@@ -155,28 +155,38 @@ The terminology prompt is written for Hy-MT3. With other models you can use `Ins
 
 To use the GPU, replace the files in `LlamaDir` with a GPU build of llama.cpp, for example `llama-bXXXX-bin-win-vulkan-x64.zip` (Windows, Vulkan) or a CUDA build (NVIDIA). Put the GPU DLLs (e.g. `ggml-vulkan.dll`, `vulkan-1.dll`) in the same folder as the exe. No code changes are needed.
 
-Tested on an AMD Radeon 760M with the Vulkan build (b13417) and Hy-MT3-1.8B-Q4_K_M:
+See [Performance](#performance) for measured numbers.
+For a small 1.8B model the difference is small. CPU (`GPULayers = 0`) is the safer default for this model; GPU builds are more useful with larger models (7B+), and even then a 9B model is slow on an integrated GPU.
 
-| | CPU build | Vulkan build |
+## Performance
+
+Test machine: Ryzen 5 7640HS (6 cores / 12 threads, 8 threads used), AMD Radeon 760M iGPU, 16 GB LPDDR5-5600 **single channel**, Windows 11. llama.cpp b13413 (CPU build) and b13417 (Vulkan build), `-c 4096 -np 1`, thinking disabled (`--reasoning off`).
+
+Generation speed (tok/s):
+
+| Model (Q4_K_M) | CPU build | Vulkan build (all layers on GPU) |
 |---|---|---|
-| Short sentence (6 tokens generated) | 0.37 s | 0.26 s |
-| Generation speed | ~16 tok/s | ~24 tok/s |
-| Prompt processing (single request) | ~200 tok/s | ~23 tok/s |
-| Model load | ~2 s | ~3-6 s |
+| Hy-MT3-1.8B (~1.2 GB) | ~16 | ~24 |
+| Qwen3.5-9B (~5.7 GB) | ~4 | ~6.3 |
 
-For a small 1.8B model the difference is small. In the test, the Vulkan build repeated its output on a long input while the CPU build stopped normally. CPU (`GPULayers = 0`) is the safer default for this model; GPU builds are more useful with larger models (7B+).
+Short sentence translation (`Hello, how are you?`):
 
-## Local reasoning models
+| Model | CPU | Vulkan |
+|---|---|---|
+| Hy-MT3-1.8B | 0.37 s | 0.26 s |
+| Qwen3.5-9B | 2.6 s | 1.2 s |
 
-Tested with `Qwen3.5-9B-Q4_K_M.gguf` on CPU (Ryzen 5 7640HS, 8 threads):
+Other observations:
 
-| | Result |
-|---|---|
-| Model load | ~6 s |
-| Generation | ~4 tok/s (a short sentence takes 2-3 s) |
-| With `DisableLocalThinking = True` (`--reasoning off`) | no `reasoning_content`, direct translation |
+| | Hy-MT3-1.8B CPU | Hy-MT3-1.8B Vulkan | Qwen3.5-9B CPU | Qwen3.5-9B Vulkan |
+|---|---|---|---|---|
+| Model load | ~2 s | ~3-6 s | ~6 s | ~15 s |
+| Prompt processing | ~200 tok/s | ~23 tok/s | ~20-40 tok/s | ~15 tok/s |
 
-A 9B model is too slow on CPU for interactive translation; the 1.8B Hy-MT3 model (~16 tok/s) is the better local choice.
+- Vulkan GPU memory for Qwen3.5-9B: 33/33 layers offloaded, ~4.9 GB model buffer.
+- The 1.8B Vulkan build repeated its output on a long paragraph (6x repeated ~60-word text) while the CPU build stopped normally; Qwen3.5-9B translated a 3x repeated paragraph in ~9.6 s without repeating.
+- The machine is limited by **memory bandwidth**: single-channel LPDDR5-5600 gives ~30 GB/s usable, so reading a 5.7 GB model once per token caps generation at ~5-6 tok/s. Both measurements above are close to that limit; dual-channel memory would roughly double it.
+- Remote API (DeepSeek, thinking disabled): 0.45-0.7 s per short sentence including network round trip.
 
 ## Notes
 
