@@ -1,0 +1,71 @@
+﻿AppType=JavaFX
+Build1=Default,b4j.example
+File1=Layout1.bjl
+FileGroup1=Default Group
+Group=Default Group
+Library1=jcore
+Library2=jfx
+Library3=jxui
+Library4=jshell
+Library5=javaobject
+Module1=jLlama
+NumberOfFiles=1
+NumberOfLibraries=5
+NumberOfModules=1
+Version=8.9
+@EndOfDesignText@
+#Region Project Attributes
+	#MainFormWidth: 600
+	#MainFormHeight: 600
+#End Region
+
+Sub Process_Globals
+	Private fx As JFX
+	Private MainForm As Form
+	Private xui As XUI
+	Private Button1 As B4XView
+	Private TextArea1 As TextArea
+	Private TextField1 As TextField
+	Private tr As jLlama
+End Sub
+
+Sub AppStart (Form1 As Form, Args() As String)
+	MainForm = Form1
+	MainForm.RootPane.LoadLayout("Layout1")
+	MainForm.Title = "jLlama"
+	MainForm.Show
+
+	tr.Initialize
+	tr.ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
+	tr.LlamaDir = "C:\Root\llama"
+
+	' Simple UI: input box on top, translate button, result below.
+	TextField1.Initialize("TextField1")
+	MainForm.RootPane.AddNode(TextField1, 10, 10, 580, 30)
+	TextField1.Text = "Hello"
+
+	Button1.Text = "Translate"
+	Button1.Left = 10
+	Button1.Top = 50
+	Button1.Width = 120
+	Button1.Height = 30
+
+	TextArea1.Initialize("TextArea1")
+	MainForm.RootPane.AddNode(TextArea1, 10, 90, 580, 480)
+	TextArea1.Text = ""
+End Sub
+
+Sub Button1_Click
+	Dim input As String = TextField1.Text.Trim
+	If input = "" Then Return
+	If tr.Running Then Return
+	Button1.Enabled = False
+	TextArea1.Text = "Translating..."
+	Wait For (tr.Translate(input)) Complete (text As String)
+	If tr.LastError <> "" Then
+		TextArea1.Text = "(error) " & tr.LastError
+	Else
+		TextArea1.Text = text
+	End If
+	Button1.Enabled = True
+End Sub
