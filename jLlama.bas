@@ -4,17 +4,23 @@ ModulesStructureVersion=1
 Type=Class
 Version=8.9
 @EndOfDesignText@
-' jLlama - translate text with a local GGUF model through llama-completion.exe (jShell).
+' jLlama - translate text with a local GGUF model through llama.cpp.
 '
 ' The llama-4.2.0.jar / jllama.dll bindings are too old to load the
-' hunyuan-dense architecture used by Hy-MT3, so the llama.cpp CLI does the work.
+' hunyuan-dense architecture used by Hy-MT3, so the llama.cpp CLI binaries do the work.
+'
+' Two modes:
+'   UseServer = True  (default): keeps llama-server.exe running with the model loaded
+'       in memory. Each translation is one HTTP request to 127.0.0.1:ServerPort and the
+'       prompt KV cache is reused, so calls after the first are ~0.25s. Call StopServer
+'       (or let the app exit) to stop it.
+'   UseServer = False: starts llama-completion.exe for every call (slow, ~2.5s per call),
+'       kept as a fallback.
 '
 ' The model translates a newline-separated block line by line and keeps the line
-' count, so several sentences can be translated in a single model load.
+' count, so several sentences can be translated in a single request.
 '
-' All translation methods are ResumableSubs: the process is started with
-' Shell.Run and the method waits for its ProcessCompleted event, so the UI
-' thread is never blocked.
+' All translation methods are ResumableSubs, so the UI thread is never blocked.
 '
 ' Example:
 '   Dim tr As jLlama
@@ -32,12 +38,17 @@ Sub Class_Globals
 	Public GPULayers As Int = 0
 	Public TimeoutMs As Long = 600000
 	Public MaxTokens As Int = 0 ' 0 = automatic from input length
+	Public UseServer As Boolean = True
+	Public ServerPort As Int = 18080
+	Public CtxSize As Int = 4096
 	' Results of the last call
 	Public LastError As String
 	Public LastStdOut As String
 	Public LastStdErr As String
 	Public Running As Boolean
+	Public ServerRunning As Boolean
 	Private sh As Shell
+	Private serverShell As Shell
 End Sub
 
 'Initializes the object. You can add parameters to this method if needed.
@@ -52,37 +63,118 @@ Public Sub Initialize
 	Threads = t
 End Sub
 
+' Starts llama-server.exe (if not running) and waits until the model is loaded and
+' /health returns 200. Takes about 2-4 seconds on first call. Returns True on success.
+Public Sub StartServer As ResumableSub
+	If ServerRunning Then Return True
+	Dim exe As String = File.Combine(LlamaDir, "llama-server.exe")
+	If File.Exists(LlamaDir, "llama-server.exe") = False Then
+		LastError = "llama-server.exe not found: " & exe
+		Return False
+	End If
+	Dim parent As String = File.GetFileParent(ModelPath)
+	Dim name As String = File.GetName(ModelPath)
+	If File.Exists(parent, name) = False Then
+		LastError = "model file not found: " & ModelPath
+		Return False
+	End If
+
+	Dim args As List
+	args.Initialize
+	args.Add("-m")
+	args.Add(ModelPath)
+	args.Add("-c")
+	args.Add(CtxSize.As(String))
+	args.Add("-np")
+	args.Add("1")
+	args.Add("-ngl")
+	args.Add(GPULayers.As(String))
+	args.Add("-t")
+	args.Add(Threads.As(String))
+	args.Add("--host")
+	args.Add("127.0.0.1")
+	args.Add("--port")
+	args.Add(ServerPort.As(String))
+	args.Add("--no-webui")
+	args.Add("--log-disable")
+	serverShell.InitializeDoNotHandleQuotes("serverShell", exe, args)
+	serverShell.WorkingDirectory = LlamaDir
+	serverShell.Run(-1)
+
+	' Wait for the model to load (first /health answers 503 while loading).
+	Dim deadline As Long = DateTime.Now + 120000
+	Do While DateTime.Now < deadline
+		Sleep(250)
+		Wait For (WaitForHealth) Complete (healthy As Boolean)
+		If healthy Then
+			ServerRunning = True
+			LastError = ""
+			Return True
+		End If
+	Loop
+	LastError = "llama-server did not become ready within 120 seconds"
+	StopServer
+	Return False
+End Sub
+
+' Stops the llama-server.exe process.
+Public Sub StopServer
+	If serverShell <> Null Then
+		If serverShell.IsInitialized Then
+			Try
+				serverShell.KillProcess
+			Catch
+				Log(LastException)
+			End Try
+		End If
+		serverShell = Null
+	End If
+	ServerRunning = False
+End Sub
+
+Private Sub WaitForHealth As ResumableSub
+	Dim job As HttpJob
+	job.Initialize("", Me)
+	job.Download("http://127.0.0.1:" & ServerPort & "/health")
+	Wait For (job) JobDone(job As HttpJob)
+	Dim ok As Boolean = job.Success
+	If ok = False And job.Response <> Null Then
+		' 503 = still loading the model, not an error; keep polling quietly.
+		If job.Response.StatusCode = 503 Then ok = False
+	End If
+	job.Release
+	Return ok
+End Sub
+
 ' Translates a single sentence wrapped with the instruction prefix.
 ' Returns the translation, or "" on failure (see LastError).
 Public Sub Translate(Sentence As String) As ResumableSub
 	Dim prompt As String = Instruction & Sentence
-	Wait For (RunBlock(prompt)) Complete (ok As Boolean)
-	If ok = False Then Return ""
-	Return CleanOne(LastStdOut, prompt)
+	Wait For (RunPrompt(prompt)) Complete (text As String)
+	Return text
 End Sub
 
 ' Translates a single prompt as-is (no instruction prefix is added).
 ' Returns the translation, or "" on failure (see LastError).
 Public Sub TranslateRaw(Prompt As String) As ResumableSub
-	Wait For (RunBlock(Prompt)) Complete (ok As Boolean)
-	If ok = False Then Return ""
-	Return CleanOne(LastStdOut, Prompt)
+	Wait For (RunPrompt(Prompt)) Complete (text As String)
+	Return text
 End Sub
 
 ' Translates several independent sentences (one per list item, each must be a
 ' single line). They are sent as one newline-separated block, so the whole batch
-' costs a single model load. Returns a List with one translation per sentence in
+' costs a single request. Returns a List with one translation per sentence in
 ' the same order, or Null on failure (see LastError).
 Public Sub TranslateAll(Sentences As List) As ResumableSub
 	Dim out As List
 	out.Initialize
 	If Sentences.Size = 0 Then Return out
 	Dim prompt As String = Instruction & Chr(10) & JoinList(Sentences)
-	Wait For (RunBlock(prompt)) Complete (ok As Boolean)
-	If ok = False Then Return Null
-	Dim lines() As String = SplitLines(LastStdOut)
+	Wait For (RunPrompt(prompt)) Complete (text As String)
+	If LastError <> "" Then Return Null
+	Dim lines() As String = SplitText(text)
 	If lines.Length <> Sentences.Size Then
-		LastError = "expected " & Sentences.Size & " translated lines but got " & lines.Length & ": " & LastStdOut
+		LastError = "expected " & Sentences.Size & " translated lines but got " & lines.Length & ": " & text
 		Return Null
 	End If
 	For Each l As String In lines
@@ -92,7 +184,7 @@ Public Sub TranslateAll(Sentences As List) As ResumableSub
 End Sub
 
 ' Translates a multi-line text and keeps its line structure (blank lines stay
-' blank). All non-blank lines are translated in a single model load; if the
+' blank). All non-blank lines are translated in a single request; if the
 ' model's output line count does not match, it falls back to one run per line.
 ' Returns the translated text, or Null on failure (see LastError).
 Public Sub TranslateLines(Text As String) As ResumableSub
@@ -108,10 +200,10 @@ Public Sub TranslateLines(Text As String) As ResumableSub
 	If nonBlank.Size = 0 Then Return normalized
 
 	Dim prompt As String = Instruction & Chr(10) & JoinList(nonBlank)
-	Wait For (RunBlock(prompt)) Complete (ok As Boolean)
+	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Dim translated As List
-	If ok Then
-		Dim outLines() As String = SplitLines(LastStdOut)
+	If LastError = "" Then
+		Dim outLines() As String = SplitText(text)
 		If outLines.Length = nonBlank.Size Then
 			translated.Initialize
 			For Each o As String In outLines
@@ -125,9 +217,9 @@ Public Sub TranslateLines(Text As String) As ResumableSub
 		translated.Initialize
 		For Each l As String In nonBlank
 			Dim p As String = Instruction & l
-			Wait For (RunBlock(p)) Complete (ok2 As Boolean)
-			If ok2 = False Then Return Null
-			translated.Add(CleanOne(LastStdOut, p))
+			Wait For (RunPrompt(p)) Complete (one As String)
+			If LastError <> "" Then Return Null
+			translated.Add(one)
 		Next
 	End If
 
@@ -146,14 +238,54 @@ Public Sub TranslateLines(Text As String) As ResumableSub
 	Return sb.ToString
 End Sub
 
-' Starts llama-completion.exe with the given prompt and waits for it to exit.
-' Returns True if it exited normally (exit code 0). LastStdOut / LastStdErr and
-' LastError are updated either way.
-Private Sub RunBlock(Prompt As String) As ResumableSub
+' Runs one translation (server or CLI depending on UseServer).
+' Returns the cleaned translation text; sets LastError on failure.
+Private Sub RunPrompt(Prompt As String) As ResumableSub
 	LastError = ""
 	LastStdOut = ""
 	LastStdErr = ""
+	If UseServer Then
+		Wait For (StartServer) Complete (ok As Boolean)
+		If ok = False Then Return ""
+		Wait For (WaitForChat(Prompt)) Complete (text As String)
+		If LastError <> "" Then Return ""
+		Return text
+	End If
+	' CLI fallback: llama-completion.exe per call.
+	Wait For (RunCli(Prompt)) Complete (ok As Boolean)
+	If ok = False Then Return ""
+	Return CleanOne(LastStdOut, Prompt)
+End Sub
 
+' Sends one chat completion request to the running llama-server.
+Private Sub WaitForChat(Prompt As String) As ResumableSub
+	Dim maxTok As Int = CalcMaxTokens(Prompt.Length)
+	Dim body As String = "{""messages"":[{""role"":""user"",""content"":" & JsonStr(Prompt) & "}],""n_predict"":" & maxTok & ",""temperature"":0.7,""top_p"":0.8,""top_k"":20,""repeat_penalty"":1.05}"
+	Dim job As HttpJob
+	job.Initialize("", Me)
+	job.PostString("http://127.0.0.1:" & ServerPort & "/v1/chat/completions", body)
+	job.GetRequest.SetContentType("application/json; charset=utf-8")
+	job.GetRequest.Timeout = TimeoutMs
+	Wait For (job) JobDone(job As HttpJob)
+	Dim resp As String = job.GetString
+	LastStdOut = resp
+	If job.Success = False Then
+		LastError = "llama-server request failed: " & job.ErrorMessage
+		job.Release
+		Return ""
+	End If
+	job.Release
+	Dim text As String = ExtractContent(resp)
+	If text = Null Then
+		LastError = "unexpected llama-server response: " & resp
+		Return ""
+	End If
+	Return text.Trim
+End Sub
+
+' Starts llama-completion.exe with the given prompt and waits for it to exit.
+' Returns True if it exited normally (exit code 0).
+Private Sub RunCli(Prompt As String) As ResumableSub
 	Dim exe As String = File.Combine(LlamaDir, "llama-completion.exe")
 	If File.Exists(LlamaDir, "llama-completion.exe") = False Then
 		LastError = "llama-completion.exe not found: " & exe
@@ -213,7 +345,7 @@ Private Sub CalcMaxTokens(Chars As Int) As Int
 End Sub
 
 ' Removes ANSI color codes, an echoed prompt (if a build prints it anyway) and
-' the trailing " [end of text]" marker; trims the result.
+' the trailing " [end of text]" marker; trims the result. (CLI mode only.)
 Private Sub CleanOne(Raw As String, PromptTail As String) As String
 	Dim s As String = StripMarkers(Raw)
 	Dim idx As Int = s.IndexOf(PromptTail)
@@ -231,10 +363,10 @@ Private Sub StripMarkers(Raw As String) As String
 End Sub
 
 ' Splits a block answer into non-empty trimmed lines.
-Private Sub SplitLines(Raw As String) As String()
+Private Sub SplitText(Text As String) As String()
 	Dim res As List
 	res.Initialize
-	For Each l As String In Regex.Split(Chr(10), StripMarkers(Raw))
+	For Each l As String In Regex.Split(Chr(10), Text.Replace(Chr(13) & Chr(10), Chr(10)))
 		If l.Trim <> "" Then res.Add(l.Trim)
 	Next
 	Dim arr(res.Size) As String
@@ -252,4 +384,100 @@ Private Sub JoinList(Items As List) As String
 		sb.Append(Items.Get(i))
 	Next
 	Return sb.ToString
+End Sub
+
+' Quotes a string as a JSON string literal.
+Private Sub JsonStr(S As String) As String
+	Dim sb As StringBuilder
+	sb.Initialize
+	sb.Append("""")
+	For i = 0 To S.Length - 1
+		Dim c As String = S.CharAt(i)
+		If c = """" Or c = "\" Then
+			sb.Append("\" & c)
+		Else If c = Chr(10) Then
+			sb.Append("\n")
+		Else If c = Chr(13) Then
+			sb.Append("\r")
+		Else If c = Chr(9) Then
+			sb.Append("\t")
+		Else If Asc(c) < 32 Then
+			sb.Append("\u" & Hex4(Asc(c)))
+		Else
+			sb.Append(c)
+		End If
+	Next
+	sb.Append("""")
+	Return sb.ToString
+End Sub
+
+' Extracts choices[0].message.content from an OpenAI-style JSON response.
+' Returns Null if the field is missing.
+Private Sub ExtractContent(Json As String) As String
+	Dim start As Int = Json.IndexOf("""content""")
+	If start < 0 Then Return Null
+	start = start + 9
+	Dim p As Int = Json.SubString(start).IndexOf(":")
+	If p < 0 Then Return Null
+	p = p + start + 1
+	Do While p < Json.Length And (Json.CharAt(p) = " " Or Json.CharAt(p) = Chr(10) Or Json.CharAt(p) = Chr(13) Or Json.CharAt(p) = Chr(9))
+		p = p + 1
+	Loop
+	If p >= Json.Length Or Json.CharAt(p) <> """" Then Return Null
+	p = p + 1
+	Dim sb As StringBuilder
+	sb.Initialize
+	Do While p < Json.Length
+		Dim ch As String = Json.CharAt(p)
+		p = p + 1
+		If ch = """" Then Exit
+		If ch = "\" And p < Json.Length Then
+			Dim e As String = Json.CharAt(p)
+			p = p + 1
+			If e = "n" Then
+				sb.Append(Chr(10))
+			Else If e = "r" Then
+				sb.Append(Chr(13))
+			Else If e = "t" Then
+				sb.Append(Chr(9))
+			Else If e = "u" And p + 4 <= Json.Length Then
+				Dim code As Int = ParseHex(Json.SubString2(p, p + 4))
+				p = p + 4
+				sb.Append(Chr(code))
+			Else
+				sb.Append(e)
+			End If
+		Else
+			sb.Append(ch)
+		End If
+	Loop
+	Return sb.ToString
+End Sub
+
+Private Sub ParseHex(H As String) As Int
+	Dim v As Int = 0
+	For i = 0 To H.Length - 1
+		Dim d As Int = Asc(H.CharAt(i))
+		If d >= 48 And d <= 57 Then
+			v = v * 16 + (d - 48)
+		Else If d >= 65 And d <= 70 Then
+			v = v * 16 + (d - 55)
+		Else If d >= 97 And d <= 102 Then
+			v = v * 16 + (d - 87)
+		End If
+	Next
+	Return v
+End Sub
+
+Private Sub Hex4(v As Int) As String
+	Dim s As String = ""
+	For i = 3 To 0 Step -1
+		Dim d As Int = Bit.And(Bit.ShiftRight(v, i * 4), 15)
+		If d < 10 Then
+			s = s & Chr(48 + d)
+		Else
+			s = s & Chr(55 + d)
+		End If
+	Next
+	Return s
 End Sub

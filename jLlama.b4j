@@ -8,11 +8,12 @@ Library2=jfx
 Library3=jxui
 Library4=jshell
 Library5=javaobject
+Library6=jokhttputils2
 Module1=jLlama
 NumberOfFiles=1
-NumberOfLibraries=5
+NumberOfLibraries=6
 NumberOfModules=1
-Version=8.9
+Version=10
 @EndOfDesignText@
 #Region Project Attributes
 	#MainFormWidth: 600
@@ -68,4 +69,8 @@ Sub Button1_Click
 		TextArea1.Text = text
 	End If
 	Button1.Enabled = True
+End Sub
+
+Sub MainForm_CloseRequest (EventData As Event)
+	tr.StopServer
 End Sub
