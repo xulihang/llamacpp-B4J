@@ -1,2 +1,148 @@
-# llamacpp-B4J
-B4J app to use llamacpp
+# llamacpp-B4J (jLlama)
+
+A B4J class that translates text with a local GGUF model through [llama.cpp](https://github.com/ggml-org/llama.cpp).
+The class is `jLlama.bas`; `jLlama.b4j` is a small demo UI (text box, language field, Translate button) and also shows how to use the class.
+
+## How it works
+
+- The class starts `llama-server` from `LlamaDir` and keeps it running, so the model stays loaded in memory. Every translation is one HTTP request to `127.0.0.1:ServerPort` on `/v1/chat/completions`, and the prompt cache is reused. Calls after the first take about 0.25 s for a short sentence.
+- Processes are started with the B4J `Shell` library (no JNA, no native bindings). This works with current llama.cpp builds, including model architectures that old Java bindings (such as `llama-4.2.0.jar`) cannot load.
+- `UseServer = False` is a fallback that runs `llama-completion` once per call (~2.5 s per call).
+- Works on Windows, Linux and macOS.
+- All `Translate*` methods are `ResumableSub`s, so the UI thread is never blocked.
+
+## Requirements
+
+- B4J project libraries: `jcore`, `jfx`, `jxui`, `jshell`, `javaobject`, `jokhttputils2`.
+- A llama.cpp release for your OS. Put the binaries in `LlamaDir`:
+  - Windows: `llama-server.exe`, `llama-completion.exe` and all the DLLs from the release zip.
+  - Linux / macOS: `llama-server`, `llama-completion` and the shared libraries. The class sets the execute permission if it is missing.
+- A GGUF model file (tested with `Hy-MT3-1.8B-Q4_K_M.gguf`).
+
+## Quick start
+
+```b4j
+Sub Class_Globals
+    Private tr As jLlama
+End Sub
+
+Sub AppStart (Form1 As Form, Args() As String)
+    tr.Initialize
+    tr.LlamaDir = "C:\Root\llama"
+    tr.ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
+    Wait For (tr.Translate("Hello")) Complete (text As String)
+    If tr.LastError <> "" Then Log(tr.LastError) Else Log(text)
+End Sub
+
+Sub MainForm_CloseRequest (EventData As Event)
+    tr.StopServer
+End Sub
+```
+
+`Initialize` sets per-OS defaults: on Windows `LlamaDir = C:\Root\llama` and the model path above; on Linux/macOS a `llama` folder next to the jar (`File.DirApp`) and the model file beside the jar. Set `LlamaDir` and `ModelPath` before the first translation.
+
+## Settings
+
+Set these public fields before calling `Translate*`.
+
+| Field | Default | Description |
+|---|---|---|
+| `TargetLanguage` | `"zh"` | Target language used by `Translate`, `TranslateAll`, `TranslateLines`. A language code (`zh`, `en`, `ja`, `zh-TW`, `zh-HK`, `fr`, ...) or an English name (`Chinese`). Codes are converted to English names for the prompt; `zh-TW`/`zh-HK`/`zh-Hant` map to Traditional Chinese. |
+| `Instruction` | `""` | When non-empty, replaces the generated instruction for `Translate`, `TranslateAll`, `TranslateLines`. The text is appended after a newline: `Instruction & Chr(10) & Text`. `TranslateTo*` always uses the language argument instead. |
+| `Terms` | Null | Terminology map: source term → target term, e.g. `CreateMap("Dragon": "巨龙", "Magic Sword": "魔法之剑")`. When non-empty, the prompt uses the Hy-MT3 terminology format (see below). |
+| `LlamaDir` | see above | Folder that contains `llama-server(.exe)` and `llama-completion(.exe)`. |
+| `ModelPath` | see above | Full path of the GGUF file. Any model supported by your llama.cpp build works. |
+| `Threads` | min(CPU cores, 8) | `-t` value. |
+| `GPULayers` | `999` | `-ngl` value. 999 = offload as many layers as the GPU memory allows; 0 = CPU only. CPU-only llama.cpp builds ignore it. Changing it (or `Threads`) restarts the server on the next translation (only for a server started by this class, not an adopted one). |
+| `CtxSize` | `4096` | `-c` value (context size). Increase it for long texts. |
+| `MaxTokens` | `0` | Generation limit (`n_predict` / `-n`). 0 = automatic from the input length (3 characters per token, at least 128). |
+| `UseServer` | True | True = persistent `llama-server`; False = run `llama-completion` per call. |
+| `ServerPort` | `18080` | Local port for `llama-server`. Change it if another program uses this port. |
+| `TimeoutMs` | `600000` | Timeout for each request. |
+
+## Methods
+
+| Method | Returns | Description |
+|---|---|---|
+| `StartServer` | Boolean | Starts `llama-server` and waits until the model is loaded. |
+| `StopServer` | | Stops the server (ours or an adopted leftover one). Call it from `MainForm_CloseRequest`. |
+| `Translate (Sentence)` | String | Translates one sentence into `TargetLanguage`. `""` on failure (see `LastError`). |
+| `TranslateTo (Sentence, Language)` | String | Same, into the given language. |
+| `TranslateRaw (Prompt)` | String | Sends the prompt as-is, without adding an instruction. |
+| `TranslateAll (Sentences As List)` | List | Translates a list of sentences into `TargetLanguage` in one request. |
+| `TranslateAllTo (Sentences As List, Language)` | List | Same, into the given language. |
+| `TranslateLines (Text)` | String | Translates a multi-line text and keeps its line structure. |
+| `TranslateLinesTo (Text, Language)` | String | Same, into the given language. |
+| `LanguageName (Language)` | String | Converts a language code or name to the English name used in prompts, e.g. `zh` → `Chinese`. |
+
+All translation methods except `LanguageName` are `ResumableSub`s:
+
+```b4j
+Wait For (tr.TranslateTo("Hello", "Japanese")) Complete (text As String)
+```
+
+### TranslateAll with multi-line sentences
+
+`TranslateAll` / `TranslateAllTo` take a List where each item is one independent sentence. An item may contain newlines:
+
+- Each item is split into its non-blank lines and all lines of the whole list are translated together in one request.
+- Translated lines are merged back (joined with `Chr(10)`), so the result is a List with one translation per input sentence, in the same order.
+- If the model's output line count does not match the input, it falls back to translating line by line. If that fails, the result is `Null` and `LastError` is set.
+- An item with no non-blank lines (e.g. `""`) is returned unchanged.
+
+### TranslateLines
+
+Translates one multi-line text. Non-blank lines are sent in one request and blank lines are kept in place. Falls back to line-by-line translation when the output line count does not match. Returns `Null` on failure.
+
+## Prompts
+
+By default the Hy-MT3 instruction is used:
+
+```
+Translate the following segment into {language}, without additional explanation：{text}
+```
+
+When `Terms` is not empty, the Hy-MT3 terminology prompt (from the Hy-MT3 model card) is used instead:
+
+```
+Reference the following translations:
+{source term} translates to {target term}
+...
+
+Translate the following text into {language}. Note that you must ONLY output the translated result without any additional explanation:
+
+{text}
+```
+
+The terminology prompt is written for Hy-MT3. With other models you can use `Instruction` to define your own prompt.
+
+## Server lifecycle
+
+- The first translation starts `llama-server` and waits for `/health` to return 200 (about 2-4 s).
+- If the B4J app crashes or is force-killed, `llama-server` may still be running. On the next start the class checks `ServerPort`:
+  - Another program is using the port → `LastError` is set ("not llama-server; change ServerPort") and the call fails.
+  - A `llama-server` with the same model is running → it is adopted and reused (`AdoptedServer = True`).
+  - A `llama-server` with a different model is running → that process is killed and a new server is started.
+- `StopServer` stops a server started by the class and also an adopted one (found by port with `netstat`/`lsof`/`ss`). If `KillProcess` leaves the process alive, it waits a moment and force-kills the PID.
+- `StartServer` is called automatically by `Translate*`; you normally only need `StopServer` on app close.
+
+## GPU
+
+To use the GPU, replace the files in `LlamaDir` with a GPU build of llama.cpp, for example `llama-bXXXX-bin-win-vulkan-x64.zip` (Windows, Vulkan) or a CUDA build (NVIDIA). Put the GPU DLLs (e.g. `ggml-vulkan.dll`, `vulkan-1.dll`) in the same folder as the exe. No code changes are needed.
+
+Tested on an AMD Radeon 760M with the Vulkan build (b13417) and Hy-MT3-1.8B-Q4_K_M:
+
+| | CPU build | Vulkan build |
+|---|---|---|
+| Short sentence (6 tokens generated) | 0.37 s | 0.26 s |
+| Generation speed | ~16 tok/s | ~24 tok/s |
+| Prompt processing (single request) | ~200 tok/s | ~23 tok/s |
+| Model load | ~2 s | ~3-6 s |
+
+For a small 1.8B model the difference is small. In the test, the Vulkan build repeated its output on a long input while the CPU build stopped normally. CPU (`GPULayers = 0`) is the safer default for this model; GPU builds are more useful with larger models (7B+).
+
+## Notes
+
+- With `MaxTokens = 0` and long inputs the model may repeat text. Typical translation units (sentences, short paragraphs) work best.
+- If llama.cpp reports `unknown model architecture`, update llama.cpp; the class does not need to change.
+- GitHub release downloads can be slow in some regions; a GitHub proxy prefix (e.g. `https://gh-proxy.com/` + the original URL) can be used to download the llama.cpp release zip. In our test `ghfast.top` and `mirror.ghproxy.com` did not connect.
