@@ -22,13 +22,24 @@ Version=8.9
 '
 ' All translation methods are ResumableSubs, so the UI thread is never blocked.
 '
-' Example:
+' Example (local model):
 '   Dim tr As jLlama
 '   tr.Initialize
 '   tr.ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
 '   tr.LlamaDir = "C:\Root\llama"   ' folder with llama-server(.exe) / llama-completion(.exe)
 '   Wait For (tr.Translate("Hello")) Complete (text As String)
 '   If tr.LastError <> "" Then Log(tr.LastError) Else Log(text)
+'
+' Example (remote OpenAI-compatible API, e.g. DeepSeek): no llama.cpp binaries needed,
+' the local server is not started.
+'   Dim tr As jLlama
+'   tr.Initialize
+'   tr.ApiUrl = "https://api.deepseek.com/chat/completions"
+'   tr.ApiKey = "sk-..."
+'   tr.ApiModel = "deepseek-flash"     ' or "deepseek-v4-pro"
+'   Wait For (tr.Translate("Hello")) Complete (text As String)
+' Thinking mode of reasoning models (DeepSeek V4 etc.) is disabled by default
+' (DisableThinking = True); set DisableThinking = False to keep it.
 '
 ' Target language:
 '   tr.TargetLanguage = "en"          ' language code ("zh", "en", "ja", "zh-TW", ...) or English name
@@ -60,6 +71,17 @@ Sub Class_Globals
 	Public Terms As Map
 	Public LlamaDir As String = ""
 	Public ModelPath As String = ""
+	' Remote OpenAI-compatible API (e.g. DeepSeek). When ApiUrl is non-empty, requests
+	' go to ApiUrl instead of the local llama-server (put the full chat completions
+	' URL, e.g. "https://api.deepseek.com/chat/completions").
+	Public ApiUrl As String = ""
+	Public ApiKey As String = ""
+	Public ApiModel As String = "deepseek-flash"
+	' Send "thinking":{"type":"disabled"} in API requests (DeepSeek V4 models support
+	' it; other servers ignore unknown fields, or set this to False for them).
+	Public DisableThinking As Boolean = True
+	' Max output tokens for API requests (0 = automatic from input length).
+	Public ApiMaxTokens As Int = 0
 	Public Threads As Int = 8
 	' Default: offload everything the GPU can hold (only active with a GPU-enabled
 	' llama.cpp build; CPU-only builds just ignore it). Set to 0 to force CPU.
@@ -739,10 +761,10 @@ Private Sub TranslateLinesImpl(Text As String, Language As String) As ResumableS
 	If nonBlank.Size = 0 Then Return normalized
 
 	Dim prompt As String = BuildPrompt(Language, JoinList(nonBlank), Chr(10))
-	Wait For (RunPrompt(prompt)) Complete (text As String)
+	Wait For (RunPrompt(prompt)) Complete (Text As String)
 	Dim translated As List
 	If LastError = "" Then
-		Dim outLines() As String = SplitText(text)
+		Dim outLines() As String = SplitText(Text)
 		If outLines.Length = nonBlank.Size Then
 			translated.Initialize
 			For Each o As String In outLines
@@ -783,6 +805,11 @@ Private Sub RunPrompt(Prompt As String) As ResumableSub
 	LastError = ""
 	LastStdOut = ""
 	LastStdErr = ""
+	If ApiUrl.Trim <> "" Then
+		Wait For (CallApi(Prompt)) Complete (text As String)
+		If LastError <> "" Then Return ""
+		Return CleanOne(text, Prompt)
+	End If
 	If UseServer Then
 		Wait For (StartServer) Complete (ok As Boolean)
 		If ok = False Then Return ""
@@ -794,6 +821,46 @@ Private Sub RunPrompt(Prompt As String) As ResumableSub
 	Wait For (RunCli(Prompt)) Complete (ok As Boolean)
 	If ok = False Then Return ""
 	Return CleanOne(LastStdOut, Prompt)
+End Sub
+
+' Sends one chat completion request to a remote OpenAI-compatible API (ApiUrl).
+' Returns the assistant content; sets LastError on failure. reasoning_content is
+' ignored, so reasoning models work even when thinking is not disabled.
+Private Sub CallApi(Prompt As String) As ResumableSub
+	Dim maxTok As Int = ApiMaxTokens
+	If maxTok <= 0 Then maxTok = CalcMaxTokens(Prompt.Length)
+	Dim sb As StringBuilder
+	sb.Initialize
+	sb.Append("{""model"":").Append(JsonStr(ApiModel))
+	sb.Append(",""messages"":[{""role"":""user"",""content"":").Append(JsonStr(Prompt)).Append("}]")
+	If DisableThinking Then sb.Append(",""thinking"":{""type"":""disabled""}")
+	If maxTok > 0 Then sb.Append(",""max_tokens"":").Append(maxTok)
+	sb.Append("}")
+	Dim job As HttpJob
+	job.Initialize("", Me)
+	job.PostString(ApiUrl.Trim, sb.ToString)
+	job.GetRequest.SetContentType("application/json; charset=utf-8")
+	If ApiKey.Trim <> "" Then job.GetRequest.SetHeader("Authorization", "Bearer " & ApiKey.Trim)
+	job.GetRequest.Timeout = TimeoutMs
+	Wait For (job) JobDone(job As HttpJob)
+	If job.Success = False Then
+		' On HTTP errors (4xx/5xx) GetString throws, so build the message from the
+		' response without reading the body.
+		Dim code As Int = 0
+		If job.Response <> Null Then code = job.Response.StatusCode
+		LastError = "API request failed (HTTP " & code & "): " & job.ErrorMessage
+		job.Release
+		Return ""
+	End If
+	Dim resp As String = job.GetString
+	LastStdOut = resp
+	job.Release
+	Dim text As String = ExtractContent(resp)
+	If text = Null Then
+		LastError = "unexpected API response: " & resp
+		Return ""
+	End If
+	Return text.Trim
 End Sub
 
 ' Sends one chat completion request to the running llama-server.

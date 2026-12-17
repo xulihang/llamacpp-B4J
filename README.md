@@ -3,6 +3,8 @@
 A B4J class that translates text with a local GGUF model through [llama.cpp](https://github.com/ggml-org/llama.cpp).
 The class is `jLlama.bas`; `jLlama.b4j` is a small demo UI (text box, language field, Translate button) and also shows how to use the class.
 
+It can also translate through a remote OpenAI-compatible API (tested with DeepSeek), see [Remote API](#remote-api).
+
 ## How it works
 
 - The class starts `llama-server` from `LlamaDir` and keeps it running, so the model stays loaded in memory. Every translation is one HTTP request to `127.0.0.1:ServerPort` on `/v1/chat/completions`, and the prompt cache is reused. Calls after the first take about 0.25 s for a short sentence.
@@ -59,6 +61,11 @@ Set these public fields before calling `Translate*`.
 | `UseServer` | True | True = persistent `llama-server`; False = run `llama-completion` per call. |
 | `ServerPort` | `18080` | Local port for `llama-server`. Change it if another program uses this port. |
 | `TimeoutMs` | `600000` | Timeout for each request. |
+| `ApiUrl` | `""` | Full chat completions URL of an OpenAI-compatible API, e.g. `https://api.deepseek.com/chat/completions`. When non-empty, requests go to this API instead of the local llama.cpp server (no llama.cpp binaries needed, the server is not started). |
+| `ApiKey` | `""` | API key, sent as `Authorization: Bearer <key>`. |
+| `ApiModel` | `deepseek-flash` | Model name for the API (`deepseek-flash`, `deepseek-v4-pro`, ...). |
+| `DisableThinking` | `True` | Sends `"thinking":{"type":"disabled"}` so DeepSeek V4 models answer without reasoning. Set to `False` to keep thinking mode, or for API providers that reject unknown fields. |
+| `ApiMaxTokens` | `0` | `max_tokens` for API requests. 0 = automatic from the input length. |
 
 ## Methods
 
@@ -93,6 +100,23 @@ Wait For (tr.TranslateTo("Hello", "Japanese")) Complete (text As String)
 ### TranslateLines
 
 Translates one multi-line text. Non-blank lines are sent in one request and blank lines are kept in place. Falls back to line-by-line translation when the output line count does not match. Returns `Null` on failure.
+
+## Remote API
+
+Set `ApiUrl`, `ApiKey` and `ApiModel`; everything else (language, `Instruction`, `Terms`, `TranslateAll`, `TranslateLines`, ...) works the same as with the local model.
+
+```b4j
+tr.ApiUrl = "https://api.deepseek.com/chat/completions"
+tr.ApiKey = "sk-..."
+tr.ApiModel = "deepseek-v4-pro"
+Wait For (tr.TranslateAllTo(list, "en")) Complete (res As List)
+```
+
+- Thinking mode is off by default (`DisableThinking = True`): without it, `deepseek-flash` spends about 80-285 reasoning tokens per request; with it, only the translation is generated. When thinking is on, `reasoning_content` is ignored and only `content` is returned.
+- When `ApiUrl` is set, `LlamaDir` / `ModelPath` are not used and `ServerRunning` stays `False`.
+- HTTP errors (bad key, rate limit, ...) are reported in `LastError` with the status code and the server message.
+- `Terms` uses the Hy-MT3 terminology prompt; DeepSeek models follow it correctly.
+- The API key is stored in your code; do not commit it to a public repository.
 
 ## Prompts
 
