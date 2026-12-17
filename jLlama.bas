@@ -45,6 +45,13 @@ Sub Class_Globals
 	' generated from TargetLanguage (for Translate*; TranslateTo* always uses the
 	' language passed to it).
 	Public Instruction As String = ""
+	' Optional terminology: a Map of source term -> target term (e.g. "Dragon" -> "巨龙").
+	' When non-empty, the prompt uses the Hy-MT3 terminology format:
+	'   Reference the following translations:
+	'   Dragon translates to 巨龙
+	'   ...
+	' Translate the following text into <language>. ...
+	Public Terms As Map
 	Public LlamaDir As String = ""
 	Public ModelPath As String = ""
 	Public Threads As Int = 8
@@ -440,19 +447,57 @@ Public Sub IsLinux As Boolean
 	Return IsWindows = False And IsMac = False
 End Sub
 
-' Instruction prefix for the Translate* methods: the custom Instruction when set,
-' otherwise generated from TargetLanguage.
-Private Sub CurrentInstruction As String
-	If Instruction <> "" Then Return Instruction
-	Return InstructionFor(TargetLanguage)
-End Sub
-
 ' Instruction prefix for a target language: "Translate the following segment into
 ' <English language name>, without additional explanation："
 Private Sub InstructionFor(Language As String) As String
 	Dim name As String = LanguageName(Language)
 	If name = "" Then name = "Chinese"
 	Return "Translate the following segment into " & name & ", without additional explanation："
+End Sub
+
+' Builds the full prompt: instruction + separator + text.
+'   - Instruction set (custom)        -> Instruction & Sep & Text
+'   - Terms set                        -> Hy-MT3 terminology format (see BuildTermsPrompt)
+'   - otherwise                        -> InstructionFor(Language) & Sep & Text
+Private Sub BuildPrompt(Language As String, Text As String, Sep As String) As String
+	If Instruction <> "" Then Return Instruction & Sep & Text
+	If Terms <> Null Then
+		If Terms.IsInitialized Then
+			If Terms.Size > 0 Then Return BuildTermsPrompt(Language, Text)
+		End If
+	End If
+	Return InstructionFor(Language) & Sep & Text
+End Sub
+
+' Hy-MT3 terminology prompt (from the model card "Terminology" section):
+'   Reference the following translations:
+'   {term} translates to {translation}
+'
+'   Translate the following text into {target_lang}. Note that you must ONLY output
+'   the translated result without any additional explanation:
+'
+'   {text}
+Private Sub BuildTermsPrompt(Language As String, Text As String) As String
+	Dim name As String = LanguageName(Language)
+	If name = "" Then name = "Chinese"
+	Dim sb As StringBuilder
+	sb.Initialize
+	sb.Append("Reference the following translations:")
+	For Each k As Object In Terms.Keys
+		Dim v As Object = Terms.Get(k)
+		If k <> Null And v <> Null Then
+			Dim ks As String = k.As(String).Trim
+			Dim vs As String = v.As(String).Trim
+			If ks <> "" And vs <> "" Then
+				sb.Append(Chr(10)).Append(ks).Append(" translates to ").Append(vs)
+			End If
+		End If
+	Next
+	sb.Append(Chr(10)).Append(Chr(10))
+	sb.Append("Translate the following text into ").Append(name).Append(". Note that you must ONLY output the translated result without any additional explanation:")
+	sb.Append(Chr(10)).Append(Chr(10))
+	sb.Append(Text)
+	Return sb.ToString
 End Sub
 
 ' Converts a language code ("zh", "en", "ja", "zh-TW", "zh_CN", "pt-BR", ...) to the
@@ -505,7 +550,7 @@ End Sub
 ' Translates a single sentence into TargetLanguage (the sentence is wrapped with the
 ' instruction prefix). Returns the translation, or "" on failure (see LastError).
 Public Sub Translate(Sentence As String) As ResumableSub
-	Dim prompt As String = CurrentInstruction & Sentence
+	Dim prompt As String = BuildPrompt(TargetLanguage, Sentence, "")
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Return text
 End Sub
@@ -513,7 +558,7 @@ End Sub
 ' Translates a single sentence into the given language ("zh", "en", "ja", "zh-TW",
 ' "French", ...). Returns the translation, or "" on failure (see LastError).
 Public Sub TranslateTo(Sentence As String, Language As String) As ResumableSub
-	Dim prompt As String = InstructionFor(Language) & Sentence
+	Dim prompt As String = BuildPrompt(Language, Sentence, "")
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Return text
 End Sub
@@ -530,21 +575,21 @@ End Sub
 ' costs a single request. Returns a List with one translation per sentence in
 ' the same order, or Null on failure (see LastError).
 Public Sub TranslateAll(Sentences As List) As ResumableSub
-	Wait For (TranslateAllImpl(Sentences, CurrentInstruction)) Complete (res As List)
+	Wait For (TranslateAllImpl(Sentences, TargetLanguage)) Complete (res As List)
 	Return res
 End Sub
 
 ' Same as TranslateAll, into the given language.
 Public Sub TranslateAllTo(Sentences As List, Language As String) As ResumableSub
-	Wait For (TranslateAllImpl(Sentences, InstructionFor(Language))) Complete (res As List)
+	Wait For (TranslateAllImpl(Sentences, Language)) Complete (res As List)
 	Return res
 End Sub
 
-Private Sub TranslateAllImpl(Sentences As List, Instr As String) As ResumableSub
+Private Sub TranslateAllImpl(Sentences As List, Language As String) As ResumableSub
 	Dim out As List
 	out.Initialize
 	If Sentences.Size = 0 Then Return out
-	Dim prompt As String = Instr & Chr(10) & JoinList(Sentences)
+	Dim prompt As String = BuildPrompt(Language, JoinList(Sentences), Chr(10))
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	If LastError <> "" Then Return Null
 	Dim lines() As String = SplitText(text)
@@ -563,17 +608,17 @@ End Sub
 ' model's output line count does not match, it falls back to one run per line.
 ' Returns the translated text, or Null on failure (see LastError).
 Public Sub TranslateLines(Text As String) As ResumableSub
-	Wait For (TranslateLinesImpl(Text, CurrentInstruction)) Complete (res As String)
+	Wait For (TranslateLinesImpl(Text, TargetLanguage)) Complete (res As String)
 	Return res
 End Sub
 
 ' Same as TranslateLines, into the given language.
 Public Sub TranslateLinesTo(Text As String, Language As String) As ResumableSub
-	Wait For (TranslateLinesImpl(Text, InstructionFor(Language))) Complete (res As String)
+	Wait For (TranslateLinesImpl(Text, Language)) Complete (res As String)
 	Return res
 End Sub
 
-Private Sub TranslateLinesImpl(Text As String, Instr As String) As ResumableSub
+Private Sub TranslateLinesImpl(Text As String, Language As String) As ResumableSub
 	Dim normalized As String = Text
 	normalized = normalized.Replace(Chr(13) & Chr(10), Chr(10))
 	normalized = normalized.Replace(Chr(13), Chr(10))
@@ -585,7 +630,7 @@ Private Sub TranslateLinesImpl(Text As String, Instr As String) As ResumableSub
 	Next
 	If nonBlank.Size = 0 Then Return normalized
 
-	Dim prompt As String = Instr & Chr(10) & JoinList(nonBlank)
+	Dim prompt As String = BuildPrompt(Language, JoinList(nonBlank), Chr(10))
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Dim translated As List
 	If LastError = "" Then
@@ -602,7 +647,7 @@ Private Sub TranslateLinesImpl(Text As String, Instr As String) As ResumableSub
 		' Block run failed or line count mismatch: translate line by line.
 		translated.Initialize
 		For Each l As String In nonBlank
-			Dim p As String = Instr & l
+			Dim p As String = BuildPrompt(Language, l, "")
 			Wait For (RunPrompt(p)) Complete (one As String)
 			If LastError <> "" Then Return Null
 			translated.Add(one)
