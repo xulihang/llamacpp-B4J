@@ -570,10 +570,12 @@ Public Sub TranslateRaw(Prompt As String) As ResumableSub
 	Return text
 End Sub
 
-' Translates several independent sentences (one per list item, each must be a
-' single line). They are sent as one newline-separated block, so the whole batch
-' costs a single request. Returns a List with one translation per sentence in
-' the same order, or Null on failure (see LastError).
+' Translates several independent sentences (one per list item). All lines are sent
+' as one newline-separated block, so the whole batch costs a single request.
+' A sentence may itself contain newlines: it is split into its lines, translated
+' with the rest of the batch, then merged back (lines joined by Chr(10)).
+' Returns a List with one translation per input sentence in the same order, or
+' Null on failure (see LastError).
 Public Sub TranslateAll(Sentences As List) As ResumableSub
 	Wait For (TranslateAllImpl(Sentences, TargetLanguage)) Complete (res As List)
 	Return res
@@ -589,18 +591,80 @@ Private Sub TranslateAllImpl(Sentences As List, Language As String) As Resumable
 	Dim out As List
 	out.Initialize
 	If Sentences.Size = 0 Then Return out
-	Dim prompt As String = BuildPrompt(Language, JoinList(Sentences), Chr(10))
-	Wait For (RunPrompt(prompt)) Complete (text As String)
-	If LastError <> "" Then Return Null
-	Dim lines() As String = SplitText(text)
-	If lines.Length <> Sentences.Size Then
-		LastError = "expected " & Sentences.Size & " translated lines but got " & lines.Length & ": " & text
-		Return Null
+
+	' Split every sentence into non-blank lines, remembering how many lines each
+	' input sentence has so the results can be merged back into the same shape.
+	Dim lineCounts(Sentences.Size) As Int
+	Dim allLines As List
+	allLines.Initialize
+	For i = 0 To Sentences.Size - 1
+		Dim lines() As String = SplitNonBlankLines(Sentences.Get(i).As(String))
+		lineCounts(i) = lines.Length
+		For Each l As String In lines
+			allLines.Add(l)
+		Next
+	Next
+
+	Dim translated As List
+	translated.Initialize
+	If allLines.Size > 0 Then
+		Dim prompt As String = BuildPrompt(Language, JoinList(allLines), Chr(10))
+		Wait For (RunPrompt(prompt)) Complete (text As String)
+		Dim outLines() As String = Null
+		If LastError = "" Then
+			Dim lines2() As String = SplitText(text)
+			If lines2.Length = allLines.Size Then outLines = lines2
+		End If
+		If outLines <> Null Then
+			For Each o As String In outLines
+				translated.Add(o)
+			Next
+		Else
+			' Block run failed or line count mismatch: translate line by line.
+			For Each l As String In allLines
+				Dim p As String = BuildPrompt(Language, l, "")
+				Wait For (RunPrompt(p)) Complete (one As String)
+				If LastError <> "" Then Return Null
+				translated.Add(one)
+			Next
+		End If
 	End If
-	For Each l As String In lines
-		out.Add(l)
+
+	' Merge the translated lines back into one string per input sentence.
+	Dim k As Int = 0
+	For i = 0 To Sentences.Size - 1
+		Dim n As Int = lineCounts(i)
+		If n = 0 Then
+			out.Add(Sentences.Get(i).As(String))
+		Else
+			Dim sb As StringBuilder
+			sb.Initialize
+			For j = 0 To n - 1
+				If j > 0 Then sb.Append(Chr(10))
+				sb.Append(translated.Get(k))
+				k = k + 1
+			Next
+			out.Add(sb.ToString)
+		End If
 	Next
 	Return out
+End Sub
+
+' Normalizes line endings (CRLF / CR -> LF) and returns the non-blank trimmed lines.
+Private Sub SplitNonBlankLines(Text As String) As String()
+	Dim normalized As String = Text
+	normalized = normalized.Replace(Chr(13) & Chr(10), Chr(10))
+	normalized = normalized.Replace(Chr(13), Chr(10))
+	Dim res As List
+	res.Initialize
+	For Each l As String In Regex.Split(Chr(10), normalized)
+		If l.Trim <> "" Then res.Add(l)
+	Next
+	Dim arr(res.Size) As String
+	For i = 0 To res.Size - 1
+		arr(i) = res.Get(i)
+	Next
+	Return arr
 End Sub
 
 ' Translates a multi-line text and keeps its line structure (blank lines stay
