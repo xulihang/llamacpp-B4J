@@ -190,22 +190,26 @@ Public Sub StartServer As ResumableSub
 	End If
 
 	AdoptedServer = False
+	Dim sCtx As String = CtxSize
+	Dim sGpu As String = GPULayers
+	Dim sThreads As String = Threads
+	Dim sPort As String = ServerPort
 	Dim args As List
 	args.Initialize
 	args.Add("-m")
 	args.Add(ModelPath)
 	args.Add("-c")
-	args.Add(CtxSize.As(String))
+	args.Add(sCtx)
 	args.Add("-np")
 	args.Add("1")
 	args.Add("-ngl")
-	args.Add(GPULayers.As(String))
+	args.Add(sGpu)
 	args.Add("-t")
-	args.Add(Threads.As(String))
+	args.Add(sThreads)
 	args.Add("--host")
 	args.Add("127.0.0.1")
 	args.Add("--port")
-	args.Add(ServerPort.As(String))
+	args.Add(sPort)
 	args.Add("--no-webui")
 	args.Add("--log-disable")
 	' Reinitialize with the current exe/args (overwrites the previous ones).
@@ -436,16 +440,18 @@ Private Sub KillPortOwner As Boolean
 		shl.Initialize("tl", "tasklist", Array("/FI", "PID eq " & pid, "/FO", "CSV", "/NH"))
 		Dim r1 As ShellSyncResult = shl.RunSynchronous(5000)
 		If r1.StdOut.ToLowerCase.Contains("llama-server.exe") = False Then Return False
+		Dim sPid As String = pid
 		Dim shk As Shell
-		shk.Initialize("tk", "taskkill", Array("/F", "/PID", pid.As(String)))
+		shk.Initialize("tk", "taskkill", Array("/F", "/PID", sPid))
 		Dim r2 As ShellSyncResult = shk.RunSynchronous(5000)
 		Return r2.Success And r2.ExitCode = 0
 	End If
 	' Linux / macOS: check the process command, then kill it.
-	Dim rp As ShellSyncResult = RunToolSync("/bin/ps|/usr/bin/ps|ps", Array("-p", pid.As(String), "-o", "comm="))
+	Dim sPid2 As String = pid
+	Dim rp As ShellSyncResult = RunToolSync("/bin/ps|/usr/bin/ps|ps", Array("-p", sPid2, "-o", "comm="))
 	If rp = Null Then Return False
 	If rp.Success = False Or rp.StdOut.ToLowerCase.Contains("llama-server") = False Then Return False
-	Dim rk As ShellSyncResult = RunToolSync("/bin/kill|/usr/bin/kill|kill", Array("-9", pid.As(String)))
+	Dim rk As ShellSyncResult = RunToolSync("/bin/kill|/usr/bin/kill|kill", Array("-9", sPid2))
 	If rk = Null Then Return False
 	Return rk.Success And rk.ExitCode = 0
 End Sub
@@ -520,8 +526,10 @@ Private Sub BuildTermsPrompt(Language As String, Text As String) As String
 	For Each k As Object In Terms.Keys
 		Dim v As Object = Terms.Get(k)
 		If k <> Null And v <> Null Then
-			Dim ks As String = k.As(String).Trim
-			Dim vs As String = v.As(String).Trim
+			Dim ks As String = k
+			Dim vs As String = v
+			ks = ks.Trim
+			vs = vs.Trim
 			If ks <> "" And vs <> "" Then
 				sb.Append(Chr(10)).Append(ks).Append(" translates to ").Append(vs)
 			End If
@@ -632,7 +640,8 @@ Private Sub TranslateAllImpl(Sentences As List, Language As String) As Resumable
 	Dim allLines As List
 	allLines.Initialize
 	For i = 0 To Sentences.Size - 1
-		Dim lines() As String = SplitNonBlankLines(Sentences.Get(i).As(String))
+		Dim sent As String = Sentences.Get(i)
+		Dim lines() As String = SplitNonBlankLines(sent)
 		lineCounts(i) = lines.Length
 		For Each l As String In lines
 			allLines.Add(l)
@@ -669,7 +678,8 @@ Private Sub TranslateAllImpl(Sentences As List, Language As String) As Resumable
 	For i = 0 To Sentences.Size - 1
 		Dim n As Int = lineCounts(i)
 		If n = 0 Then
-			out.Add(Sentences.Get(i).As(String))
+			Dim sent2 As String = Sentences.Get(i)
+			out.Add(sent2)
 		Else
 			Dim sb As StringBuilder
 			sb.Initialize
@@ -835,12 +845,15 @@ Private Sub RunCli(Prompt As String) As ResumableSub
 	args.Add(ModelPath)
 	args.Add("-p")
 	args.Add(Prompt)
+	Dim sMax As String = CalcMaxTokens(Prompt.Length)
+	Dim sGpu As String = GPULayers
+	Dim sThreads As String = Threads
 	args.Add("-n")
-	args.Add(CalcMaxTokens(Prompt.Length).As(String))
+	args.Add(sMax)
 	args.Add("-ngl")
-	args.Add(GPULayers.As(String))
+	args.Add(sGpu)
 	args.Add("-t")
-	args.Add(Threads.As(String))
+	args.Add(sThreads)
 	args.Add("--no-warmup")
 	args.Add("-st") ' single turn: generate once, then exit
 	args.Add("--jinja") ' use the model's embedded chat template
