@@ -35,6 +35,12 @@ Version=8.9
 '   Wait For (tr.Translate("你好")) Complete (text As String)
 '   Wait For (tr.TranslateTo("Hello", "Japanese")) Complete (text As String)   ' per call
 ' Setting Instruction to a non-empty string overrides the generated instruction for Translate*.
+'
+' GPU: replace the files in LlamaDir with a GPU build of llama.cpp (e.g. the CUDA or
+' Vulkan release archive; GPU binaries/DLLs must sit in the same folder as the exe).
+' GPULayers (default 999 = offload as many layers as the GPU memory allows) is passed
+' as -ngl; set GPULayers = 0 to force CPU. Changing GPULayers or Threads on a running
+' server restarts it on the next translation.
 Sub Class_Globals
 	' Public settings (set before calling Translate*)
 	' Target language for Translate / TranslateAll / TranslateLines: language code ("zh",
@@ -55,7 +61,9 @@ Sub Class_Globals
 	Public LlamaDir As String = ""
 	Public ModelPath As String = ""
 	Public Threads As Int = 8
-	Public GPULayers As Int = 0
+	' Default: offload everything the GPU can hold (only active with a GPU-enabled
+	' llama.cpp build; CPU-only builds just ignore it). Set to 0 to force CPU.
+	Public GPULayers As Int = 999
 	Public TimeoutMs As Long = 600000
 	Public MaxTokens As Int = 0 ' 0 = automatic from input length
 	Public UseServer As Boolean = True
@@ -72,6 +80,8 @@ Sub Class_Globals
 	Public AdoptedServer As Boolean
 	Private sh As Shell
 	Private serverShell As Shell
+	Private startedWithGPULayers As Int
+	Private startedWithThreads As Int
 End Sub
 
 'Initializes the object. You can add parameters to this method if needed.
@@ -106,10 +116,18 @@ Public Sub StartServer As ResumableSub
 	If ServerRunning Then
 		' Make sure a server we started earlier is still alive.
 		Wait For (ProbeHealth) Complete (h As Boolean)
-		If h Then Return True
-		ServerRunning = False
-		AdoptedServer = False
-		serverShell = Null
+		If h Then
+			' A server we started ourselves (not adopted) is restarted when GPU layers
+			' or threads changed, so those settings take effect at runtime.
+			If AdoptedServer = False And (startedWithGPULayers <> GPULayers Or startedWithThreads <> Threads) Then
+				StopServer
+			Else
+				Return True
+			End If
+		Else
+			ServerRunning = False
+			AdoptedServer = False
+		End If
 	End If
 	Dim exeName As String = ExeFileName("llama-server")
 	Dim exe As String = File.Combine(LlamaDir, exeName)
@@ -190,6 +208,7 @@ Public Sub StartServer As ResumableSub
 	args.Add(ServerPort.As(String))
 	args.Add("--no-webui")
 	args.Add("--log-disable")
+	' Reinitialize with the current exe/args (overwrites the previous ones).
 	serverShell.InitializeDoNotHandleQuotes("serverShell", exe, args)
 	serverShell.WorkingDirectory = LlamaDir
 	serverShell.Run(-1)
@@ -201,6 +220,8 @@ Public Sub StartServer As ResumableSub
 		Wait For (ProbeHealth) Complete (healthy As Boolean)
 		If healthy Then
 			ServerRunning = True
+			startedWithGPULayers = GPULayers
+			startedWithThreads = Threads
 			LastError = ""
 			Return True
 		End If
@@ -213,7 +234,9 @@ End Sub
 ' Stops the llama-server process (ours, or an adopted leftover one).
 Public Sub StopServer
 	Dim killed As Boolean = False
-	' Note: a declared Shell variable is never Null in B4X, so test IsInitialized.
+	' Keep the Shell object itself: setting it to Null leaves an uninitialized wrapper
+	' behind, which can't be initialized again. IsInitialized tells whether it holds
+	' a process we started.
 	If serverShell <> Null Then
 		If serverShell.IsInitialized Then
 			Try
@@ -222,12 +245,23 @@ Public Sub StopServer
 			Catch
 				Log(LastException)
 			End Try
-			serverShell = Null
 		End If
 	End If
+	Dim wasRunning As Boolean = ServerRunning
 	If killed = False And AdoptedServer Then
 		' We only adopted it, so no Shell handle: find the PID by port and kill it.
 		KillPortOwner
+	Else If killed And wasRunning Then
+		' KillProcess can leave the process alive (seen in plain-jar runs). Give the
+		' process a moment to exit, then force-kill it by PID if it still holds the port.
+		Dim pid As Int = 0
+		Dim deadline As Long = DateTime.Now + 2000
+		Do While DateTime.Now < deadline
+			Sleep(200)
+			pid = FindPortPid
+			If pid = 0 Then Exit
+		Loop
+		If pid <> 0 Then KillPortOwner
 	End If
 	AdoptedServer = False
 	ServerRunning = False
