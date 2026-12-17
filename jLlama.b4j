@@ -37,8 +37,9 @@ Sub AppStart (Form1 As Form, Args() As String)
 	MainForm.Show
 
 	tr.Initialize
-	tr.ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
-	tr.LlamaDir = "C:\Root\llama"
+	' Default LlamaDir / ModelPath are set per OS in jLlama.Initialize:
+	' Windows: C:\Root\llama and C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf
+	' Linux/macOS: llama/ and Hy-MT3-1.8B-Q4_K_M.gguf next to the app jar
 
 	' Simple UI: input box on top, translate button, result below.
 	TextField1.Initialize("TextField1")

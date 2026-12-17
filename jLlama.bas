@@ -10,11 +10,11 @@ Version=8.9
 ' hunyuan-dense architecture used by Hy-MT3, so the llama.cpp CLI binaries do the work.
 '
 ' Two modes:
-'   UseServer = True  (default): keeps llama-server.exe running with the model loaded
+'   UseServer = True  (default): keeps llama-server running with the model loaded
 '       in memory. Each translation is one HTTP request to 127.0.0.1:ServerPort and the
 '       prompt KV cache is reused, so calls after the first are ~0.25s. Call StopServer
 '       (or let the app exit) to stop it.
-'   UseServer = False: starts llama-completion.exe for every call (slow, ~2.5s per call),
+'   UseServer = False: starts llama-completion for every call (slow, ~2.5s per call),
 '       kept as a fallback.
 '
 ' The model translates a newline-separated block line by line and keeps the line
@@ -26,14 +26,14 @@ Version=8.9
 '   Dim tr As jLlama
 '   tr.Initialize
 '   tr.ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
-'   tr.LlamaDir = "C:\Root\llama"
+'   tr.LlamaDir = "C:\Root\llama"   ' folder with llama-server(.exe) / llama-completion(.exe)
 '   Wait For (tr.Translate("Hello")) Complete (text As String)
 '   If tr.LastError <> "" Then Log(tr.LastError) Else Log(text)
 Sub Class_Globals
 	' Public settings (set before calling Translate*)
 	Public Instruction As String = "Translate the following segment into Chinese, without additional explanation："
-	Public LlamaDir As String = "C:\Root\llama"
-	Public ModelPath As String = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
+	Public LlamaDir As String = ""
+	Public ModelPath As String = ""
 	Public Threads As Int = 8
 	Public GPULayers As Int = 0
 	Public TimeoutMs As Long = 600000
@@ -56,6 +56,14 @@ End Sub
 
 'Initializes the object. You can add parameters to this method if needed.
 Public Sub Initialize
+	If IsWindows Then
+		LlamaDir = "C:\Root\llama"
+		ModelPath = "C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf"
+	Else
+		' Linux / macOS: expect a "llama" folder next to the jar and the model beside it.
+		LlamaDir = File.Combine(File.DirApp, "llama")
+		ModelPath = File.Combine(File.DirApp, "Hy-MT3-1.8B-Q4_K_M.gguf")
+	End If
 	Dim jo As JavaObject
 	jo.InitializeStatic("java.lang.Runtime")
 	Dim rt As Object = jo.RunMethod("getRuntime", Null)
@@ -66,7 +74,7 @@ Public Sub Initialize
 	Threads = t
 End Sub
 
-' Starts llama-server.exe (if not running) and waits until the model is loaded and
+' Starts llama-server (if not running) and waits until the model is loaded and
 ' /health returns 200. Takes about 2-4 seconds on first call. Returns True on success.
 '
 ' If a llama-server left over from a crashed/force-killed previous run is already
@@ -83,11 +91,13 @@ Public Sub StartServer As ResumableSub
 		AdoptedServer = False
 		serverShell = Null
 	End If
-	Dim exe As String = File.Combine(LlamaDir, "llama-server.exe")
-	If File.Exists(LlamaDir, "llama-server.exe") = False Then
-		LastError = "llama-server.exe not found: " & exe
+	Dim exeName As String = ExeFileName("llama-server")
+	Dim exe As String = File.Combine(LlamaDir, exeName)
+	If File.Exists(LlamaDir, exeName) = False Then
+		LastError = exeName & " not found: " & exe
 		Return False
 	End If
+	MakeExecutable(exe)
 	Dim parent As String = File.GetFileParent(ModelPath)
 	Dim name As String = File.GetName(ModelPath)
 	If File.Exists(parent, name) = False Then
@@ -180,7 +190,7 @@ Public Sub StartServer As ResumableSub
 	Return False
 End Sub
 
-' Stops the llama-server.exe process (ours, or an adopted leftover one).
+' Stops the llama-server process (ours, or an adopted leftover one).
 Public Sub StopServer
 	Dim killed As Boolean = False
 	' Note: a declared Shell variable is never Null in B4X, so test IsInitialized.
@@ -260,16 +270,27 @@ Private Sub GetServedModel As ResumableSub
 	Return model
 End Sub
 
-' Compares file paths case-insensitively and allowing either slash style.
+' Compares file paths as paths of the current OS: Windows/macOS are case-insensitive
+' (and Windows accepts both slash styles), Linux is case-sensitive.
 Private Sub SameFile(A As String, B As String) As Boolean
 	If A = "" Or B = "" Then Return False
-	Dim na As String = A.Replace("\", "/").ToLowerCase
-	Dim nb As String = B.Replace("\", "/").ToLowerCase
+	Dim na As String = A.Replace("\", "/")
+	Dim nb As String = B.Replace("\", "/")
+	If IsLinux = False Then
+		na = na.ToLowerCase
+		nb = nb.ToLowerCase
+	End If
 	Return na = nb
 End Sub
 
-' Finds the PID listening on ServerPort (0 if none). Synchronous: netstat takes ~50ms.
+' Finds the PID listening on ServerPort (0 if none). Synchronous (~50ms).
 Private Sub FindPortPid As Int
+	If IsWindows Then Return FindPortPidWindows
+	If IsMac Then Return FindPortPidMac
+	Return FindPortPidLinux
+End Sub
+
+Private Sub FindPortPidWindows As Int
 	Dim pid As Int = 0
 	Dim shl As Shell
 	shl.Initialize("ns", "netstat", Array("-ano", "-p", "TCP"))
@@ -287,21 +308,123 @@ Private Sub FindPortPid As Int
 	Return pid
 End Sub
 
+' macOS: lsof (always installed, "lsof -t" prints just the PID).
+Private Sub FindPortPidMac As Int
+	Dim res As ShellSyncResult = RunToolSync("/usr/sbin/lsof|lsof", Array("-nP", "-iTCP:" & ServerPort, "-sTCP:LISTEN", "-t"))
+	If res <> Null And res.Success Then
+		For Each line As String In Regex.Split(Chr(10), res.StdOut.Replace(Chr(13), ""))
+			Dim l As String = line.Trim
+			If IsDigits(l) Then Return l
+		Next
+	End If
+	Return 0
+End Sub
+
+' Linux: "ss -ltnp" (iproute2, standard on most distributions). Lines look like:
+'   LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:* users:(("llama-server",pid=12345,fd=9))
+' Falls back to lsof if ss is not installed.
+Private Sub FindPortPidLinux As Int
+	Dim res As ShellSyncResult = RunToolSync("/usr/sbin/ss|/usr/bin/ss|/sbin/ss|/bin/ss|ss", Array("-ltnp"))
+	If res <> Null And res.Success Then
+		Dim needle As String = "127.0.0.1:" & ServerPort
+		For Each line As String In Regex.Split(Chr(10), res.StdOut.Replace(Chr(13), ""))
+			Dim l As String = line.Trim
+			If l.Contains(needle) And l.Contains("pid=") Then
+				Dim m As Matcher = Regex.Matcher("pid=(\d+)", l)
+				If m.Find Then Return m.Group(1)
+			End If
+		Next
+	End If
+	Dim r2 As ShellSyncResult = RunToolSync("/usr/sbin/lsof|lsof", Array("-nP", "-iTCP:" & ServerPort, "-sTCP:LISTEN", "-t"))
+	If r2 <> Null And r2.Success Then
+		For Each line As String In Regex.Split(Chr(10), r2.StdOut.Replace(Chr(13), ""))
+			Dim l As String = line.Trim
+			If IsDigits(l) Then Return l
+		Next
+	End If
+	Return 0
+End Sub
+
+' Runs a command synchronously, trying each "|"-separated candidate path until
+' one exists and succeeds. Used for OS tools that may live outside the PATH of a
+' GUI-launched app (found not via a login shell).
+Private Sub RunToolSync(Candidates As String, Args As List) As ShellSyncResult
+	Dim last As ShellSyncResult = Null
+	For Each exe As String In Regex.Split("|", Candidates)
+		Try
+			Dim shl As Shell
+			shl.Initialize("tool", exe, Args)
+			Dim r As ShellSyncResult = shl.RunSynchronous(5000)
+			If r.Success Then Return r
+			last = r
+		Catch
+			' not found: try the next candidate
+		End Try
+	Next
+	Return last
+End Sub
+
+Private Sub IsDigits(S As String) As Boolean
+	If S = "" Then Return False
+	Dim m As Matcher = Regex.Matcher("^[0-9]+$", S)
+	Return m.Find
+End Sub
+
 ' Kills the llama-server process listening on ServerPort. Returns True if a
 ' llama-server process was found and killed (or nothing was listening).
 ' Synchronous, so it also works from MainForm_CloseRequest while the app exits.
 Private Sub KillPortOwner As Boolean
 	Dim pid As Int = FindPortPid
 	If pid = 0 Then Return True
-	' Only kill it if it really is llama-server.exe.
-	Dim shl As Shell
-	shl.Initialize("tl", "tasklist", Array("/FI", "PID eq " & pid, "/FO", "CSV", "/NH"))
-	Dim r1 As ShellSyncResult = shl.RunSynchronous(5000)
-	If r1.StdOut.ToLowerCase.Contains("llama-server.exe") = False Then Return False
-	Dim shk As Shell
-	shk.Initialize("tk", "taskkill", Array("/F", "/PID", pid.As(String)))
-	Dim r2 As ShellSyncResult = shk.RunSynchronous(5000)
-	Return r2.Success And r2.ExitCode = 0
+	If IsWindows Then
+		' Only kill it if it really is llama-server.exe.
+		Dim shl As Shell
+		shl.Initialize("tl", "tasklist", Array("/FI", "PID eq " & pid, "/FO", "CSV", "/NH"))
+		Dim r1 As ShellSyncResult = shl.RunSynchronous(5000)
+		If r1.StdOut.ToLowerCase.Contains("llama-server.exe") = False Then Return False
+		Dim shk As Shell
+		shk.Initialize("tk", "taskkill", Array("/F", "/PID", pid.As(String)))
+		Dim r2 As ShellSyncResult = shk.RunSynchronous(5000)
+		Return r2.Success And r2.ExitCode = 0
+	End If
+	' Linux / macOS: check the process command, then kill it.
+	Dim rp As ShellSyncResult = RunToolSync("/bin/ps|/usr/bin/ps|ps", Array("-p", pid.As(String), "-o", "comm="))
+	If rp = Null Then Return False
+	If rp.Success = False Or rp.StdOut.ToLowerCase.Contains("llama-server") = False Then Return False
+	Dim rk As ShellSyncResult = RunToolSync("/bin/kill|/usr/bin/kill|kill", Array("-9", pid.As(String)))
+	If rk = Null Then Return False
+	Return rk.Success And rk.ExitCode = 0
+End Sub
+
+' Platform executable suffix: llama-server.exe on Windows, llama-server elsewhere.
+Public Sub ExeFileName(Base As String) As String
+	If IsWindows Then Return Base & ".exe"
+	Return Base
+End Sub
+
+' Makes sure the binary is executable (needed on Linux/macOS when unpacked from a zip
+' that lost the permission bit).
+Private Sub MakeExecutable(Path As String)
+	If IsWindows Then Return
+	Try
+		Dim f As JavaObject
+		f.InitializeNewInstance("java.io.File", Array(Path))
+		f.RunMethod("setExecutable", Array(True))
+	Catch
+		Log(LastException)
+	End Try
+End Sub
+
+Public Sub IsWindows As Boolean
+	Return GetSystemProperty("os.name", "").ToLowerCase.Contains("win")
+End Sub
+
+Public Sub IsMac As Boolean
+	Return GetSystemProperty("os.name", "").ToLowerCase.Contains("mac")
+End Sub
+
+Public Sub IsLinux As Boolean
+	Return IsWindows = False And IsMac = False
 End Sub
 
 ' Translates a single sentence wrapped with the instruction prefix.
@@ -409,7 +532,7 @@ Private Sub RunPrompt(Prompt As String) As ResumableSub
 		If LastError <> "" Then Return ""
 		Return text
 	End If
-	' CLI fallback: llama-completion.exe per call.
+	' CLI fallback: llama-completion per call.
 	Wait For (RunCli(Prompt)) Complete (ok As Boolean)
 	If ok = False Then Return ""
 	Return CleanOne(LastStdOut, Prompt)
@@ -441,14 +564,16 @@ Private Sub WaitForChat(Prompt As String) As ResumableSub
 	Return text.Trim
 End Sub
 
-' Starts llama-completion.exe with the given prompt and waits for it to exit.
+' Starts llama-completion with the given prompt and waits for it to exit.
 ' Returns True if it exited normally (exit code 0).
 Private Sub RunCli(Prompt As String) As ResumableSub
-	Dim exe As String = File.Combine(LlamaDir, "llama-completion.exe")
-	If File.Exists(LlamaDir, "llama-completion.exe") = False Then
-		LastError = "llama-completion.exe not found: " & exe
+	Dim exeName As String = ExeFileName("llama-completion")
+	Dim exe As String = File.Combine(LlamaDir, exeName)
+	If File.Exists(LlamaDir, exeName) = False Then
+		LastError = exeName & " not found: " & exe
 		Return False
 	End If
+	MakeExecutable(exe)
 	Dim parent As String = File.GetFileParent(ModelPath)
 	Dim name As String = File.GetName(ModelPath)
 	If File.Exists(parent, name) = False Then
