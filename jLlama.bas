@@ -82,6 +82,10 @@ Sub Class_Globals
 	Public DisableThinking As Boolean = True
 	' Max output tokens for API requests (0 = automatic from input length).
 	Public ApiMaxTokens As Int = 0
+	' Local server only: start llama-server with --reasoning off so thinking models
+	' (e.g. Qwen3.5) answer without reasoning. Needs llama.cpp b13413+; ignored by
+	' non-thinking models. Changing it restarts the server on the next translation.
+	Public DisableLocalThinking As Boolean = True
 	Public Threads As Int = 8
 	' Default: offload everything the GPU can hold (only active with a GPU-enabled
 	' llama.cpp build; CPU-only builds just ignore it). Set to 0 to force CPU.
@@ -104,6 +108,7 @@ Sub Class_Globals
 	Private serverShell As Shell
 	Private startedWithGPULayers As Int
 	Private startedWithThreads As Int
+	Private startedWithNoThinking As Boolean
 End Sub
 
 'Initializes the object. You can add parameters to this method if needed.
@@ -141,7 +146,7 @@ Public Sub StartServer As ResumableSub
 		If h Then
 			' A server we started ourselves (not adopted) is restarted when GPU layers
 			' or threads changed, so those settings take effect at runtime.
-			If AdoptedServer = False And (startedWithGPULayers <> GPULayers Or startedWithThreads <> Threads) Then
+			If AdoptedServer = False And (startedWithGPULayers <> GPULayers Or startedWithThreads <> Threads Or startedWithNoThinking <> DisableLocalThinking) Then
 				StopServer
 			Else
 				Return True
@@ -234,6 +239,10 @@ Public Sub StartServer As ResumableSub
 	args.Add(sPort)
 	args.Add("--no-webui")
 	args.Add("--log-disable")
+	If DisableLocalThinking Then
+		args.Add("--reasoning")
+		args.Add("off")
+	End If
 	' Reinitialize with the current exe/args (overwrites the previous ones).
 	serverShell.InitializeDoNotHandleQuotes("serverShell", exe, args)
 	serverShell.WorkingDirectory = LlamaDir
@@ -248,6 +257,7 @@ Public Sub StartServer As ResumableSub
 			ServerRunning = True
 			startedWithGPULayers = GPULayers
 			startedWithThreads = Threads
+			startedWithNoThinking = DisableLocalThinking
 			LastError = ""
 			Return True
 		End If
@@ -833,7 +843,10 @@ Private Sub CallApi(Prompt As String) As ResumableSub
 	sb.Initialize
 	sb.Append("{""model"":").Append(JsonStr(ApiModel))
 	sb.Append(",""messages"":[{""role"":""user"",""content"":").Append(JsonStr(Prompt)).Append("}]")
-	If DisableThinking Then sb.Append(",""thinking"":{""type"":""disabled""}")
+	If DisableThinking Then
+		sb.Append(",""thinking"":{""type"":""disabled""}")
+		sb.Append(",""chat_template_kwargs"":{""enable_thinking"":false}")
+	End If
 	If maxTok > 0 Then sb.Append(",""max_tokens"":").Append(maxTok)
 	sb.Append("}")
 	Dim job As HttpJob

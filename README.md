@@ -64,8 +64,9 @@ Set these public fields before calling `Translate*`.
 | `ApiUrl` | `""` | Full chat completions URL of an OpenAI-compatible API, e.g. `https://api.deepseek.com/chat/completions`. When non-empty, requests go to this API instead of the local llama.cpp server (no llama.cpp binaries needed, the server is not started). |
 | `ApiKey` | `""` | API key, sent as `Authorization: Bearer <key>`. |
 | `ApiModel` | `deepseek-flash` | Model name for the API (`deepseek-flash`, `deepseek-v4-pro`, ...). |
-| `DisableThinking` | `True` | Sends `"thinking":{"type":"disabled"}` so DeepSeek V4 models answer without reasoning. Set to `False` to keep thinking mode, or for API providers that reject unknown fields. |
+| `DisableThinking` | `True` | Sends `"thinking":{"type":"disabled"}` (DeepSeek) and `"chat_template_kwargs":{"enable_thinking":false}` (Qwen3/3.5) so reasoning models answer without thinking. Set to `False` to keep thinking mode, or for API providers that reject unknown fields. |
 | `ApiMaxTokens` | `0` | `max_tokens` for API requests. 0 = automatic from the input length. |
+| `DisableLocalThinking` | `True` | Local server: starts `llama-server` with `--reasoning off` so thinking models (e.g. Qwen3.5) answer without reasoning. Needs llama.cpp b13413+; non-thinking models ignore it. Changing it restarts the server on the next translation. |
 
 ## Methods
 
@@ -164,6 +165,18 @@ Tested on an AMD Radeon 760M with the Vulkan build (b13417) and Hy-MT3-1.8B-Q4_K
 | Model load | ~2 s | ~3-6 s |
 
 For a small 1.8B model the difference is small. In the test, the Vulkan build repeated its output on a long input while the CPU build stopped normally. CPU (`GPULayers = 0`) is the safer default for this model; GPU builds are more useful with larger models (7B+).
+
+## Local reasoning models
+
+Tested with `Qwen3.5-9B-Q4_K_M.gguf` on CPU (Ryzen 5 7640HS, 8 threads):
+
+| | Result |
+|---|---|
+| Model load | ~6 s |
+| Generation | ~4 tok/s (a short sentence takes 2-3 s) |
+| With `DisableLocalThinking = True` (`--reasoning off`) | no `reasoning_content`, direct translation |
+
+A 9B model is too slow on CPU for interactive translation; the 1.8B Hy-MT3 model (~16 tok/s) is the better local choice.
 
 ## Notes
 
