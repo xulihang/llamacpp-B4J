@@ -61,6 +61,11 @@ Sub AppStart (Form1 As Form, Args() As String)
 	TextArea1.Initialize("TextArea1")
 	MainForm.RootPane.AddNode(TextArea1, 10, 90, 580, 480)
 	TextArea1.Text = ""
+	
+	Dim sentences As List = Array As String("I love you, Jenny!"&CRLF&"I like you, too.","Great!")
+	tr.Terms=CreateMap("Jenny":"詹妮")
+	wait for (tr.TranslateAllTo(Array(sentences),"zh")) complete (res As List)
+	Log(res)
 End Sub
 
 Sub Button1_Click
