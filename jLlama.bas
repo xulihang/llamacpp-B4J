@@ -47,6 +47,9 @@ Sub Class_Globals
 	Public LastStdErr As String
 	Public Running As Boolean
 	Public ServerRunning As Boolean
+	' True when ServerRunning was found already running on ServerPort (left over from
+	' a crashed/force-killed previous run) and we are reusing it instead of restarting.
+	Public AdoptedServer As Boolean
 	Private sh As Shell
 	Private serverShell As Shell
 End Sub
@@ -65,8 +68,21 @@ End Sub
 
 ' Starts llama-server.exe (if not running) and waits until the model is loaded and
 ' /health returns 200. Takes about 2-4 seconds on first call. Returns True on success.
+'
+' If a llama-server left over from a crashed/force-killed previous run is already
+' listening on ServerPort:
+'   - same model  -> it is taken over and reused (AdoptedServer = True)
+'   - other model -> that process is killed and a fresh server is started
+' If the port is used by something that is not llama-server, it returns False.
 Public Sub StartServer As ResumableSub
-	If ServerRunning Then Return True
+	If ServerRunning Then
+		' Make sure a server we started earlier is still alive.
+		Wait For (ProbeHealth) Complete (h As Boolean)
+		If h Then Return True
+		ServerRunning = False
+		AdoptedServer = False
+		serverShell = Null
+	End If
 	Dim exe As String = File.Combine(LlamaDir, "llama-server.exe")
 	If File.Exists(LlamaDir, "llama-server.exe") = False Then
 		LastError = "llama-server.exe not found: " & exe
@@ -79,6 +95,53 @@ Public Sub StartServer As ResumableSub
 		Return False
 	End If
 
+	' Clean up before starting: is something already on ServerPort?
+	Wait For (ProbePort) Complete (portState As String)
+	If portState = "ready" Then
+		Wait For (GetServedModel) Complete (existingModel As String)
+		If SameFile(existingModel, ModelPath) Then
+			AdoptedServer = True
+			ServerRunning = True
+			LastError = ""
+			Return True
+		Else
+			' A llama-server with a different model is holding the port: kill it.
+			If KillPortOwner = False Then
+				LastError = "port " & ServerPort & " is in use by another llama-server (model: " & existingModel & ")"
+				Return False
+			End If
+			Sleep(500)
+		End If
+	Else If portState = "loading" Then
+		' Someone is loading a model right now; wait for it and then apply the same check.
+		Dim deadline0 As Long = DateTime.Now + 60000
+		Do While DateTime.Now < deadline0
+			Sleep(500)
+			Wait For (ProbeHealth) Complete (h2 As Boolean)
+			If h2 Then Exit
+		Loop
+		Wait For (ProbePort) Complete (portState2 As String)
+		If portState2 = "ready" Then
+			Wait For (GetServedModel) Complete (existingModel2 As String)
+			If SameFile(existingModel2, ModelPath) Then
+				AdoptedServer = True
+				ServerRunning = True
+				LastError = ""
+				Return True
+			Else
+				If KillPortOwner = False Then
+					LastError = "port " & ServerPort & " is in use by another llama-server (model: " & existingModel2 & ")"
+					Return False
+				End If
+				Sleep(500)
+			End If
+		End If
+	Else If portState = "busy" Then
+		LastError = "port " & ServerPort & " is in use by another program (not llama-server); change ServerPort"
+		Return False
+	End If
+
+	AdoptedServer = False
 	Dim args As List
 	args.Initialize
 	args.Add("-m")
@@ -105,7 +168,7 @@ Public Sub StartServer As ResumableSub
 	Dim deadline As Long = DateTime.Now + 120000
 	Do While DateTime.Now < deadline
 		Sleep(250)
-		Wait For (WaitForHealth) Complete (healthy As Boolean)
+		Wait For (ProbeHealth) Complete (healthy As Boolean)
 		If healthy Then
 			ServerRunning = True
 			LastError = ""
@@ -117,33 +180,128 @@ Public Sub StartServer As ResumableSub
 	Return False
 End Sub
 
-' Stops the llama-server.exe process.
+' Stops the llama-server.exe process (ours, or an adopted leftover one).
 Public Sub StopServer
+	Dim killed As Boolean = False
+	' Note: a declared Shell variable is never Null in B4X, so test IsInitialized.
 	If serverShell <> Null Then
 		If serverShell.IsInitialized Then
 			Try
 				serverShell.KillProcess
+				killed = True
 			Catch
 				Log(LastException)
 			End Try
+			serverShell = Null
 		End If
-		serverShell = Null
 	End If
+	If killed = False And AdoptedServer Then
+		' We only adopted it, so no Shell handle: find the PID by port and kill it.
+		KillPortOwner
+	End If
+	AdoptedServer = False
 	ServerRunning = False
 End Sub
 
-Private Sub WaitForHealth As ResumableSub
+' True if http://127.0.0.1:ServerPort/health answers 200.
+Private Sub ProbeHealth As ResumableSub
 	Dim job As HttpJob
 	job.Initialize("", Me)
 	job.Download("http://127.0.0.1:" & ServerPort & "/health")
 	Wait For (job) JobDone(job As HttpJob)
 	Dim ok As Boolean = job.Success
-	If ok = False And job.Response <> Null Then
-		' 503 = still loading the model, not an error; keep polling quietly.
-		If job.Response.StatusCode = 503 Then ok = False
-	End If
 	job.Release
 	Return ok
+End Sub
+
+' Classifies what is on ServerPort: "ready" (llama-server, 200), "loading" (llama-server
+' still loading, 503), "free" (nothing listening) or "busy" (something else).
+Private Sub ProbePort As ResumableSub
+	Dim job As HttpJob
+	job.Initialize("", Me)
+	job.Download("http://127.0.0.1:" & ServerPort & "/health")
+	Wait For (job) JobDone(job As HttpJob)
+	Dim res As String = "free"
+	If job.Success Then
+		res = "ready"
+	Else If job.Response <> Null Then
+		Dim code As Int = job.Response.StatusCode
+		If code = 503 Then
+			res = "loading"
+		Else If code > 0 Then
+			' Some other HTTP server answered on this port (404, 401, ...).
+			res = "busy"
+		End If
+		' code = 0 means the connection failed: nothing is listening.
+	End If
+	job.Release
+	Return res
+End Sub
+
+' Returns the model path served by the llama-server on ServerPort ("" if unknown).
+' llama-server's /v1/models reports {"models":[{"name":"<path>",...}]}.
+Private Sub GetServedModel As ResumableSub
+	Dim job As HttpJob
+	job.Initialize("", Me)
+	job.Download("http://127.0.0.1:" & ServerPort & "/v1/models")
+	Wait For (job) JobDone(job As HttpJob)
+	Dim model As String = ""
+	If job.Success Then
+		Dim body As String = job.GetString
+		Dim key As String = """name"":"""
+		Dim p As Int = body.IndexOf(key)
+		If p >= 0 Then
+			p = p + key.Length
+			Dim e As Int = body.SubString(p).IndexOf("""")
+			If e > 0 Then model = body.SubString2(p, p + e)
+		End If
+	End If
+	job.Release
+	Return model
+End Sub
+
+' Compares file paths case-insensitively and allowing either slash style.
+Private Sub SameFile(A As String, B As String) As Boolean
+	If A = "" Or B = "" Then Return False
+	Dim na As String = A.Replace("\", "/").ToLowerCase
+	Dim nb As String = B.Replace("\", "/").ToLowerCase
+	Return na = nb
+End Sub
+
+' Finds the PID listening on ServerPort (0 if none). Synchronous: netstat takes ~50ms.
+Private Sub FindPortPid As Int
+	Dim pid As Int = 0
+	Dim shl As Shell
+	shl.Initialize("ns", "netstat", Array("-ano", "-p", "TCP"))
+	Dim res As ShellSyncResult = shl.RunSynchronous(5000)
+	If res.Success Then
+		Dim needle As String = "127.0.0.1:" & ServerPort
+		For Each line As String In Regex.Split(Chr(10), res.StdOut.Replace(Chr(13), ""))
+			Dim l As String = line.Trim
+			If l.StartsWith("TCP") And l.Contains(needle & " ") And l.Contains("LISTENING") Then
+				Dim parts() As String = Regex.Split("\s+", l)
+				If parts.Length > 0 Then pid = parts(parts.Length - 1)
+			End If
+		Next
+	End If
+	Return pid
+End Sub
+
+' Kills the llama-server process listening on ServerPort. Returns True if a
+' llama-server process was found and killed (or nothing was listening).
+' Synchronous, so it also works from MainForm_CloseRequest while the app exits.
+Private Sub KillPortOwner As Boolean
+	Dim pid As Int = FindPortPid
+	If pid = 0 Then Return True
+	' Only kill it if it really is llama-server.exe.
+	Dim shl As Shell
+	shl.Initialize("tl", "tasklist", Array("/FI", "PID eq " & pid, "/FO", "CSV", "/NH"))
+	Dim r1 As ShellSyncResult = shl.RunSynchronous(5000)
+	If r1.StdOut.ToLowerCase.Contains("llama-server.exe") = False Then Return False
+	Dim shk As Shell
+	shk.Initialize("tk", "taskkill", Array("/F", "/PID", pid.As(String)))
+	Dim r2 As ShellSyncResult = shk.RunSynchronous(5000)
+	Return r2.Success And r2.ExitCode = 0
 End Sub
 
 ' Translates a single sentence wrapped with the instruction prefix.
