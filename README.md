@@ -160,7 +160,7 @@ For a small 1.8B model the difference is small. CPU (`GPULayers = 0`) is the saf
 
 ## Performance
 
-Test machine: Ryzen 5 7640HS (6 cores / 12 threads, 8 threads used), AMD Radeon 760M iGPU, 16 GB LPDDR5-5600 **single channel**, Windows 11. llama.cpp b13413 (CPU build) and b13417 (Vulkan build), `-c 4096 -np 1`, thinking disabled (`--reasoning off`).
+Test machine: Ryzen 5 7640HS (6 cores / 12 threads, 8 threads used), AMD Radeon 760M iGPU, 16 GB DDR5-5600 **single channel** (1 of 2 SO-DIMM slots used), Windows 11. llama.cpp b13413 (CPU build) and b13417 (Vulkan build), `-c 4096 -np 1`, thinking disabled (`--reasoning off`).
 
 Generation speed (tok/s):
 
@@ -185,7 +185,7 @@ Other observations:
 
 - Vulkan GPU memory for Qwen3.5-9B: 33/33 layers offloaded, ~4.9 GB model buffer.
 - The 1.8B Vulkan build repeated its output on a long paragraph (6x repeated ~60-word text) while the CPU build stopped normally; Qwen3.5-9B translated a 3x repeated paragraph in ~9.6 s without repeating.
-- The machine is limited by **memory bandwidth**: single-channel LPDDR5-5600 gives ~30 GB/s usable, so reading a 5.7 GB model once per token caps generation at ~5-6 tok/s. Both measurements above are close to that limit; dual-channel memory would roughly double it.
+- The machine is limited by **memory bandwidth**: single-channel DDR5-5600 gives ~30 GB/s usable, so reading a 5.7 GB model once per token caps generation at ~5-6 tok/s. Both measurements above are close to that limit. The motherboard has 2 SO-DIMM slots (max 64 GB); adding a second 16 GB DDR5-5600 module for dual channel should roughly double generation speed (estimated: ~40-50 tok/s for 1.8B, ~10-12 tok/s for 9B on Vulkan).
 - Remote API (DeepSeek, thinking disabled): 0.45-0.7 s per short sentence including network round trip.
 
 ## Notes
