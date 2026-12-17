@@ -27,6 +27,7 @@ Sub Process_Globals
 	Private Button1 As B4XView
 	Private TextArea1 As TextArea
 	Private TextField1 As TextField
+	Private LangField As TextField
 	Private tr As jLlama
 End Sub
 
@@ -52,6 +53,11 @@ Sub AppStart (Form1 As Form, Args() As String)
 	Button1.Width = 120
 	Button1.Height = 30
 
+	' Target language code or name: zh, en, ja, zh-TW, French ...
+	LangField.Initialize("LangField")
+	MainForm.RootPane.AddNode(LangField, 140, 50, 100, 30)
+	LangField.Text = "zh"
+
 	TextArea1.Initialize("TextArea1")
 	MainForm.RootPane.AddNode(TextArea1, 10, 90, 580, 480)
 	TextArea1.Text = ""
@@ -61,9 +67,11 @@ Sub Button1_Click
 	Dim input As String = TextField1.Text.Trim
 	If input = "" Then Return
 	If tr.Running Then Return
+	Dim lang As String = LangField.Text.Trim
+	If lang = "" Then lang = "zh"
 	Button1.Enabled = False
 	TextArea1.Text = "Translating..."
-	Wait For (tr.Translate(input)) Complete (text As String)
+	Wait For (tr.TranslateTo(input, lang)) Complete (text As String)
 	If tr.LastError <> "" Then
 		TextArea1.Text = "(error) " & tr.LastError
 	Else

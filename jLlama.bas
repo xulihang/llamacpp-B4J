@@ -29,9 +29,22 @@ Version=8.9
 '   tr.LlamaDir = "C:\Root\llama"   ' folder with llama-server(.exe) / llama-completion(.exe)
 '   Wait For (tr.Translate("Hello")) Complete (text As String)
 '   If tr.LastError <> "" Then Log(tr.LastError) Else Log(text)
+'
+' Target language:
+'   tr.TargetLanguage = "en"          ' language code ("zh", "en", "ja", "zh-TW", ...) or English name
+'   Wait For (tr.Translate("你好")) Complete (text As String)
+'   Wait For (tr.TranslateTo("Hello", "Japanese")) Complete (text As String)   ' per call
+' Setting Instruction to a non-empty string overrides the generated instruction for Translate*.
 Sub Class_Globals
 	' Public settings (set before calling Translate*)
-	Public Instruction As String = "Translate the following segment into Chinese, without additional explanation："
+	' Target language for Translate / TranslateAll / TranslateLines: language code ("zh",
+	' "en", "ja", "zh-TW", ...) or an English language name ("Chinese"). Converted to an
+	' English name for the prompt (see LanguageName).
+	Public TargetLanguage As String = "zh"
+	' Optional custom instruction prefix. When non-empty it replaces the instruction
+	' generated from TargetLanguage (for Translate*; TranslateTo* always uses the
+	' language passed to it).
+	Public Instruction As String = ""
 	Public LlamaDir As String = ""
 	Public ModelPath As String = ""
 	Public Threads As Int = 8
@@ -427,10 +440,80 @@ Public Sub IsLinux As Boolean
 	Return IsWindows = False And IsMac = False
 End Sub
 
-' Translates a single sentence wrapped with the instruction prefix.
-' Returns the translation, or "" on failure (see LastError).
+' Instruction prefix for the Translate* methods: the custom Instruction when set,
+' otherwise generated from TargetLanguage.
+Private Sub CurrentInstruction As String
+	If Instruction <> "" Then Return Instruction
+	Return InstructionFor(TargetLanguage)
+End Sub
+
+' Instruction prefix for a target language: "Translate the following segment into
+' <English language name>, without additional explanation："
+Private Sub InstructionFor(Language As String) As String
+	Dim name As String = LanguageName(Language)
+	If name = "" Then name = "Chinese"
+	Return "Translate the following segment into " & name & ", without additional explanation："
+End Sub
+
+' Converts a language code ("zh", "en", "ja", "zh-TW", "zh_CN", "pt-BR", ...) to the
+' English language name used in the instruction ("Chinese", "English", "Japanese",
+' "Traditional Chinese", "Portuguese", ...). A value that is not a language code
+' (for example "French" or "Brazilian Portuguese") is returned unchanged.
+Public Sub LanguageName(Language As String) As String
+	Dim c As String = Language.Trim
+	If c = "" Then Return ""
+	If LooksLikeLanguageCode(c) = False Then Return c
+	Dim tag As String = c.Replace("_", "-")
+	Dim lt As String = tag.ToLowerCase
+	If lt = "zh" Or lt.StartsWith("zh-") Then
+		' Java's Locale reports all Chinese variants as just "Chinese"; tell traditional
+		' apart because the model treats the two differently.
+		If lt = "zh-hant" Or lt.StartsWith("zh-hant-") Or lt = "zh-tw" Or lt.StartsWith("zh-tw-") Or lt = "zh-hk" Or lt = "zh-mo" Or lt = "zh-cht" Then
+			Return "Traditional Chinese"
+		End If
+		Return "Chinese"
+	End If
+	Try
+		Dim localeCls As JavaObject
+		localeCls.InitializeStatic("java.util.Locale")
+		Dim en As Object = localeCls.GetField("ENGLISH")
+		Dim loc As JavaObject = localeCls.RunMethod("forLanguageTag", Array(tag))
+		Dim name As String = loc.RunMethod("getDisplayLanguage", Array(en))
+		If name <> "" And name.ToLowerCase <> "und" And name.ToLowerCase <> lt Then
+			Return name
+		End If
+	Catch
+		Log(LastException)
+	End Try
+	' Unknown code: pass it through as-is.
+	Return c
+End Sub
+
+' True if the string looks like a BCP-47 language code or tag: 1-3 short parts of
+' 2-4 ASCII letters (or a 3-digit numeric region), separated by "-" or "_".
+Private Sub LooksLikeLanguageCode(S As String) As Boolean
+	Dim parts() As String = Regex.Split("[-_]", S)
+	If parts.Length < 1 Or parts.Length > 3 Then Return False
+	For Each p As String In parts
+		Dim letters As Matcher = Regex.Matcher("^[A-Za-z]{2,4}$", p)
+		Dim digits As Matcher = Regex.Matcher("^[0-9]{3}$", p)
+		If letters.Find = False And digits.Find = False Then Return False
+	Next
+	Return True
+End Sub
+
+' Translates a single sentence into TargetLanguage (the sentence is wrapped with the
+' instruction prefix). Returns the translation, or "" on failure (see LastError).
 Public Sub Translate(Sentence As String) As ResumableSub
-	Dim prompt As String = Instruction & Sentence
+	Dim prompt As String = CurrentInstruction & Sentence
+	Wait For (RunPrompt(prompt)) Complete (text As String)
+	Return text
+End Sub
+
+' Translates a single sentence into the given language ("zh", "en", "ja", "zh-TW",
+' "French", ...). Returns the translation, or "" on failure (see LastError).
+Public Sub TranslateTo(Sentence As String, Language As String) As ResumableSub
+	Dim prompt As String = InstructionFor(Language) & Sentence
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Return text
 End Sub
@@ -447,10 +530,21 @@ End Sub
 ' costs a single request. Returns a List with one translation per sentence in
 ' the same order, or Null on failure (see LastError).
 Public Sub TranslateAll(Sentences As List) As ResumableSub
+	Wait For (TranslateAllImpl(Sentences, CurrentInstruction)) Complete (res As List)
+	Return res
+End Sub
+
+' Same as TranslateAll, into the given language.
+Public Sub TranslateAllTo(Sentences As List, Language As String) As ResumableSub
+	Wait For (TranslateAllImpl(Sentences, InstructionFor(Language))) Complete (res As List)
+	Return res
+End Sub
+
+Private Sub TranslateAllImpl(Sentences As List, Instr As String) As ResumableSub
 	Dim out As List
 	out.Initialize
 	If Sentences.Size = 0 Then Return out
-	Dim prompt As String = Instruction & Chr(10) & JoinList(Sentences)
+	Dim prompt As String = Instr & Chr(10) & JoinList(Sentences)
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	If LastError <> "" Then Return Null
 	Dim lines() As String = SplitText(text)
@@ -469,6 +563,17 @@ End Sub
 ' model's output line count does not match, it falls back to one run per line.
 ' Returns the translated text, or Null on failure (see LastError).
 Public Sub TranslateLines(Text As String) As ResumableSub
+	Wait For (TranslateLinesImpl(Text, CurrentInstruction)) Complete (res As String)
+	Return res
+End Sub
+
+' Same as TranslateLines, into the given language.
+Public Sub TranslateLinesTo(Text As String, Language As String) As ResumableSub
+	Wait For (TranslateLinesImpl(Text, InstructionFor(Language))) Complete (res As String)
+	Return res
+End Sub
+
+Private Sub TranslateLinesImpl(Text As String, Instr As String) As ResumableSub
 	Dim normalized As String = Text
 	normalized = normalized.Replace(Chr(13) & Chr(10), Chr(10))
 	normalized = normalized.Replace(Chr(13), Chr(10))
@@ -480,7 +585,7 @@ Public Sub TranslateLines(Text As String) As ResumableSub
 	Next
 	If nonBlank.Size = 0 Then Return normalized
 
-	Dim prompt As String = Instruction & Chr(10) & JoinList(nonBlank)
+	Dim prompt As String = Instr & Chr(10) & JoinList(nonBlank)
 	Wait For (RunPrompt(prompt)) Complete (text As String)
 	Dim translated As List
 	If LastError = "" Then
@@ -497,7 +602,7 @@ Public Sub TranslateLines(Text As String) As ResumableSub
 		' Block run failed or line count mismatch: translate line by line.
 		translated.Initialize
 		For Each l As String In nonBlank
-			Dim p As String = Instruction & l
+			Dim p As String = Instr & l
 			Wait For (RunPrompt(p)) Complete (one As String)
 			If LastError <> "" Then Return Null
 			translated.Add(one)
