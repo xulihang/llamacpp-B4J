@@ -13,7 +13,7 @@ Module1=jLlama
 NumberOfFiles=1
 NumberOfLibraries=6
 NumberOfModules=1
-Version=10
+Version=10.5
 @EndOfDesignText@
 #Region Project Attributes
 	#MainFormWidth: 600
@@ -38,6 +38,8 @@ Sub AppStart (Form1 As Form, Args() As String)
 	MainForm.Show
 
 	tr.Initialize
+	tr.LlamaDir = File.Combine(File.DirApp,"llamacpp")
+	tr.ModelPath = File.Combine(File.DirApp,"plamo-3-translate-2b-Q4_K_M.gguf")
 	' Default LlamaDir / ModelPath are set per OS in jLlama.Initialize:
 	' Windows: C:\Root\llama and C:\Users\xulih\Downloads\Hy-MT3-1.8B-Q4_K_M.gguf
 	' Linux/macOS: llama/ and Hy-MT3-1.8B-Q4_K_M.gguf next to the app jar
@@ -62,10 +64,65 @@ Sub AppStart (Form1 As Form, Args() As String)
 	MainForm.RootPane.AddNode(TextArea1, 10, 90, 580, 480)
 	TextArea1.Text = ""
 	
-	Dim sentences As List = Array As String("I love you, Jenny!"&CRLF&"I like you, too.","Great!")
-	tr.Terms=CreateMap("Jenny":"詹妮")
-	wait for (tr.TranslateAllTo(Array(sentences),"zh")) complete (res As List)
+	' Split the text into sentences on the caller side: a long run-on line makes the
+	' model mix up speakers / omitted subjects (e.g. おねーちゃん -> "you, big sister").
+	' SplitSentences breaks after 。．！？!? . 、 , and keeps closing quotes with a sentence.
+	Dim src As String = "破っ!!あー、調子いい.まーたあかねはー.んなことばっかやってるからまともにモテないのよ.よけーなお世話よ.あたしはおねーちゃんと違って男なんか、大っ嫌いなの.ふーん、じゃーこの話あんたにゃ関係ないか."
+	Dim sentences As List = SplitSentences(src)
+	tr.SourceLanguage = "ja" ' source text is Japanese; helps PLaMo with omitted subjects/pronouns
+	tr.Terms=CreateMap("Jenny":"詹妮","あかね":"Akane")
+	wait for (tr.TranslateAllTo(sentences,"en")) complete (res As List)
 	Log(res)
+End Sub
+
+' Splits Japanese text into sentence units (one List item per sentence) so each sentence
+' is translated on its own line. Breaks after 。 ． ！ ？ ! ? . 、 , (not inside "..."
+' or a decimal number like 3.14); trailing closing quotes/brackets stay with the sentence.
+Sub SplitSentences(Text As String) As List
+	Dim res As List
+	res.Initialize
+	Dim cur As StringBuilder
+	cur.Initialize
+	Dim n As Int = Text.Length
+	Dim i As Int = 0
+	Do While i < n
+		Dim c As String = Text.CharAt(i)
+		cur.Append(c)
+		i = i + 1
+		If IsSplitChar(c) Then
+			Dim isBreak As Boolean = True
+			If c = "." Then
+				If i < n And Text.CharAt(i) = "." Then isBreak = False
+				If i >= 2 And Text.CharAt(i - 2) = "." Then isBreak = False
+				If i >= 2 And i < n And IsDigitChar(Text.CharAt(i - 2)) And IsDigitChar(Text.CharAt(i)) Then isBreak = False
+			End If
+			If isBreak Then
+				Do While i < n And (IsSplitChar(Text.CharAt(i)) Or IsClosingChar(Text.CharAt(i)))
+					cur.Append(Text.CharAt(i))
+					i = i + 1
+				Loop
+				Dim s As String = cur.ToString.Trim
+				If s <> "" Then res.Add(s)
+				cur.Initialize
+			End If
+		End If
+	Loop
+	Dim rest As String = cur.ToString.Trim
+	If rest <> "" Then res.Add(rest)
+	Return res
+End Sub
+
+Sub IsSplitChar(C As String) As Boolean
+	Return C = "。" Or C = "．" Or C = "！" Or C = "？" Or C = "." Or C = "!" Or C = "?" Or C = "、" Or C = ","
+End Sub
+
+Sub IsClosingChar(C As String) As Boolean
+	Return C = "」" Or C = "』" Or C = "）" Or C = ")" Or C = "】" Or C = "]" Or C = "”" Or C = """" Or C = "’" Or C = "》" Or C = "〉"
+End Sub
+
+Sub IsDigitChar(C As String) As Boolean
+	Dim a As Int = Asc(C)
+	Return a >= 48 And a <= 57
 End Sub
 
 Sub Button1_Click

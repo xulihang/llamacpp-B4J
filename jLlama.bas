@@ -47,6 +47,20 @@ Version=8.9
 '   Wait For (tr.TranslateTo("Hello", "Japanese")) Complete (text As String)   ' per call
 ' Setting Instruction to a non-empty string overrides the generated instruction for Translate*.
 '
+' PLaMo 3 Translate (plamo-3-translate-2b-GGUF) is supported natively: ModelFormat "auto"
+' detects it from the file name (contains "plamo-3-translate") and switches the prompt to
+' the model's PFML3 format. TargetLanguage takes the model's language codes ("zh" maps to
+' zh-hans, "zh-TW"/"zh-Hant" to zh-hant, others as in the model README); Terms becomes the
+' PFML3 glossary and TargetForm = "plain"/"polite" selects the Japanese style.
+' For better pronoun handling when translating Japanese into English, split the text
+' into sentences on the caller side (pass one sentence per List item to TranslateAll,
+' or one per line to TranslateLines): a long run-on line makes the model merge speakers
+' and omitted subjects. SourceLanguage = "ja", Context (scene / speakers) and History
+' (previous source/translation pairs) are also available. See README.
+'   tr.ModelPath = "C:\...\plamo-3-translate-2b-Q4_K_M.gguf"
+'   tr.TargetLanguage = "zh"
+'   Wait For (tr.Translate("Hello")) Complete (text As String)
+'
 ' GPU: replace the files in LlamaDir with a GPU build of llama.cpp (e.g. the CUDA or
 ' Vulkan release archive; GPU binaries/DLLs must sit in the same folder as the exe).
 ' GPULayers (default 999 = offload as many layers as the GPU memory allows) is passed
@@ -62,12 +76,32 @@ Sub Class_Globals
 	' generated from TargetLanguage (for Translate*; TranslateTo* always uses the
 	' language passed to it).
 	Public Instruction As String = ""
+	' How the local prompt is built:
+	'   "auto" (default): PLaMo 3 Translate (ModelPath contains "plamo-3-translate") uses
+	'       its native PFML3 prompt; other models use the instruction prompt below.
+	'   "plamo": force PFML3 (Instruction is ignored; Terms -> glossary; TargetForm -> form).
+	'   "instruct": force the instruction prompt (Hy-MT3 and other instruct models).
+	Public ModelFormat As String = "auto"
+	' PLaMo only: Japanese output style, "plain" (da/dearu) or "polite" (desu/masu).
+	' Only applied when the target language is Japanese.
+	Public TargetForm As String = ""
+	' PLaMo only: source language code or name (e.g. "ja", "Japanese"). Empty = auto-detect.
+	' Marking the source as Japanese helps with short sentences and omitted subjects
+	' (pronouns). Needs a concrete TargetLanguage.
+	Public SourceLanguage As String = ""
+	' PLaMo only: reference context for interpreting the source text, e.g. the surrounding
+	' text or a description of the situation / speakers ("女の子が友達のあかねに話して
+	' います。おねーちゃんはあたしの姉です。"). Helps resolve omitted subjects and pronouns.
+	Public Context As String = ""
+	' PLaMo only: previous source/translation pairs, a List of Array As String(source,
+	' translation) in document order. Lets the model follow earlier word choices, names
+	' and pronouns when translating a document paragraph by paragraph. Put only the
+	' translation body in each pair (no prompt/stop tokens).
+	Public History As List
 	' Optional terminology: a Map of source term -> target term (e.g. "Dragon" -> "巨龙").
-	' When non-empty, the prompt uses the Hy-MT3 terminology format:
-	'   Reference the following translations:
-	'   Dragon translates to 巨龙
-	'   ...
-	' Translate the following text into <language>. ...
+	' When non-empty, the Hy-MT3 prompt uses the model card terminology format (see
+	' BuildTermsPrompt); PLaMo models use the PFML3 glossary element instead (see
+	' BuildPlamoPrompt).
 	Public Terms As Map
 	Public LlamaDir As String = ""
 	Public ModelPath As String = ""
@@ -532,6 +566,7 @@ End Sub
 '   - Terms set                        -> Hy-MT3 terminology format (see BuildTermsPrompt)
 '   - otherwise                        -> InstructionFor(Language) & Sep & Text
 Private Sub BuildPrompt(Language As String, Text As String, Sep As String) As String
+	If IsPlamoModel Then Return BuildPlamoPrompt(Language, Text)
 	If Instruction <> "" Then Return Instruction & Sep & Text
 	If Terms <> Null Then
 		If Terms.IsInitialized Then
@@ -539,6 +574,132 @@ Private Sub BuildPrompt(Language As String, Text As String, Sep As String) As St
 		End If
 	End If
 	Return InstructionFor(Language) & Sep & Text
+End Sub
+
+' True when the local model uses the PLaMo 3 Translate PFML3 prompt format.
+Private Sub IsPlamoModel As Boolean
+	Dim f As String = ModelFormat.Trim.ToLowerCase
+	If f = "plamo" Then Return True
+	If f = "instruct" Then Return False
+	Dim p As String = ModelPath.ToLowerCase
+	Return p.Contains("plamo-3-translate") Or p.Contains("plamo3-translate")
+End Sub
+
+' PLaMo 3 Translate native PFML3 prompt (from the model README):
+'   <|plamo:tag|>dataset<|plamo:msg|>translation
+'   [<|plamo:tag|>context<|plamo:msg|>{context}]
+'   [<|plamo:tag|>input[<|plamo:key|>lang<|plamo:val|>{src}]<|plamo:msg|>{source}
+'    <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{code}<|plamo:msg|>{translation}]...   (History)
+'   [<|plamo:tag|>glossary<|plamo:index|>{source}<|plamo:item|>{target} ...]
+'   <|plamo:tag|>input[<|plamo:key|>lang<|plamo:val|>{src}]<|plamo:msg|>{text}
+'   <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{code}[<|plamo:key|>form<|plamo:val|>{form}]<|plamo:msg|>
+' The translation is generated right after the final <|plamo:msg|>. The prompt contains
+' no line breaks (llama.cpp adds the BOS token itself). Order follows the README:
+' context right after dataset, then history pairs, glossary immediately before the
+' current input.
+Private Sub BuildPlamoPrompt(Language As String, Text As String) As String
+	Dim code As String = PlamoLanguageCode(Language)
+	Dim src As String = ""
+	If SourceLanguage.Trim <> "" Then src = PlamoLanguageCode(SourceLanguage)
+	Dim sb As StringBuilder
+	sb.Initialize
+	sb.Append("<|plamo:tag|>dataset<|plamo:msg|>translation")
+	If Context.Trim <> "" Then
+		sb.Append("<|plamo:tag|>context<|plamo:msg|>").Append(Context)
+	End If
+	If History <> Null Then
+		If History.IsInitialized Then
+			For i = 0 To History.Size - 1
+				Dim pair() As String = History.Get(i)
+				If pair <> Null Then
+					If pair.Length >= 2 Then
+						If pair(0).Trim <> "" And pair(1).Trim <> "" Then
+							sb.Append("<|plamo:tag|>input")
+							If src <> "" Then sb.Append("<|plamo:key|>lang<|plamo:val|>").Append(src)
+							sb.Append("<|plamo:msg|>").Append(pair(0))
+							sb.Append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>").Append(code).Append("<|plamo:msg|>").Append(pair(1))
+						End If
+					End If
+				End If
+			Next
+		End If
+	End If
+	If Terms <> Null Then
+		If Terms.IsInitialized Then
+			If Terms.Size > 0 Then
+				Dim hasTerm As Boolean = False
+				For Each k As Object In Terms.Keys
+					Dim v As Object = Terms.Get(k)
+					If k <> Null And v <> Null Then
+						Dim ks As String = k
+						Dim vs As String = v
+						ks = ks.Trim
+						vs = vs.Trim
+						If ks <> "" And vs <> "" Then
+							If hasTerm = False Then sb.Append("<|plamo:tag|>glossary")
+							hasTerm = True
+							sb.Append("<|plamo:index|>").Append(ks).Append("<|plamo:item|>").Append(vs)
+						End If
+					End If
+				Next
+			End If
+		End If
+	End If
+	sb.Append("<|plamo:tag|>input")
+	If src <> "" Then sb.Append("<|plamo:key|>lang<|plamo:val|>").Append(src)
+	sb.Append("<|plamo:msg|>").Append(Text)
+	sb.Append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>").Append(code)
+	If code = "ja" Then
+		Dim fm As String = TargetForm.Trim.ToLowerCase
+		If fm = "plain" Or fm = "polite" Then
+			sb.Append("<|plamo:key|>form<|plamo:val|>").Append(fm)
+		End If
+	End If
+	sb.Append("<|plamo:msg|>")
+	Return sb.ToString
+End Sub
+
+' Converts a language code or English name to a PLaMo 3 Translate language code.
+' "zh"/"zh-CN"/"zh-SG" -> zh-hans, "zh-TW"/"zh-HK"/"zh-MO" -> zh-hant; other codes
+' ("ja", "en", "fr", ...) are returned lowercased. Names ("Chinese", "Japanese",
+' "Traditional Chinese", ...) are matched through Java Locale, like LanguageName.
+Private Sub PlamoLanguageCode(Language As String) As String
+	Dim c As String = Language.Trim
+	If c = "" Then c = "zh"
+	If LooksLikeLanguageCode(c) Then
+		Dim tag As String = c.Replace("_", "-").ToLowerCase
+		If tag = "zh" Or tag.StartsWith("zh-cn") Or tag.StartsWith("zh-sg") Or tag.StartsWith("zh-hans") Then Return "zh-hans"
+		If tag.StartsWith("zh-tw") Or tag.StartsWith("zh-hk") Or tag.StartsWith("zh-mo") Or tag.StartsWith("zh-hant") Then Return "zh-hant"
+		If tag = "ja-jp" Then Return "ja"
+		If tag.StartsWith("en-") Then Return "en"
+		Return tag
+	End If
+	Dim lt As String = c.ToLowerCase
+	Select Case lt
+		Case "chinese", "simplified chinese", "chinese simplified", "chinese (simplified)"
+			Return "zh-hans"
+		Case "traditional chinese", "chinese traditional", "chinese (traditional)"
+			Return "zh-hant"
+	End Select
+	' "Japanese" -> "ja", "French" -> "fr", ... via Java Locale display names.
+	Try
+		Dim localeCls As JavaObject
+		localeCls.InitializeStatic("java.util.Locale")
+		Dim en As Object = localeCls.GetField("ENGLISH")
+		For Each code As String In PlamoLanguageCodes
+			Dim loc As JavaObject = localeCls.RunMethod("forLanguageTag", Array(code))
+			Dim name As String = loc.RunMethod("getDisplayLanguage", Array(en))
+			If name <> "" And name.ToLowerCase = lt Then Return code
+		Next
+	Catch
+		Log(LastException)
+	End Try
+	Return c.Replace("_", "-").ToLowerCase
+End Sub
+
+' Language codes supported by PLaMo 3 Translate (from the model README).
+Private Sub PlamoLanguageCodes As String()
+	Return Array As String("ja", "en", "zh-hans", "zh-hant", "ko", "ar", "az", "be", "bg", "bn", "ca", "ceb", "de", "es", "et", "eu", "fa", "fr", "gu", "he", "hi", "hr", "hu", "hy", "id", "it", "jv", "ka", "kk", "km", "lt", "lv", "ml", "mr", "ms", "my", "ne", "nl", "pa", "pl", "ru", "si", "sk", "sl", "sr", "sw", "ta", "te", "th", "tl", "ur", "uz", "vi")
 End Sub
 
 ' Hy-MT3 terminology prompt (from the model card "Terminology" section):
@@ -771,10 +932,10 @@ Private Sub TranslateLinesImpl(Text As String, Language As String) As ResumableS
 	If nonBlank.Size = 0 Then Return normalized
 
 	Dim prompt As String = BuildPrompt(Language, JoinList(nonBlank), Chr(10))
-	Wait For (RunPrompt(prompt)) Complete (Text As String)
+	Wait For (RunPrompt(prompt)) Complete (resText As String)
 	Dim translated As List
 	If LastError = "" Then
-		Dim outLines() As String = SplitText(Text)
+		Dim outLines() As String = SplitText(resText)
 		If outLines.Length = nonBlank.Size Then
 			translated.Initialize
 			For Each o As String In outLines
@@ -879,7 +1040,14 @@ End Sub
 ' Sends one chat completion request to the running llama-server.
 Private Sub WaitForChat(Prompt As String) As ResumableSub
 	Dim maxTok As Int = CalcMaxTokens(Prompt.Length)
-	Dim body As String = "{""messages"":[{""role"":""user"",""content"":" & JsonStr(Prompt) & "}],""n_predict"":" & maxTok & ",""temperature"":0.7,""top_p"":0.8,""top_k"":20,""repeat_penalty"":1.05}"
+	Dim body As String
+	If IsPlamoModel Then
+		' PLaMo 3 Translate: greedy decoding and the model's stop tokens (model README).
+		' The PFML3 prompt in the user message is passed through verbatim by the chat template.
+		body = "{""messages"":[{""role"":""user"",""content"":" & JsonStr(Prompt) & "}],""n_predict"":" & maxTok & ",""temperature"":0,""stop"":[""<|plamo:tag|>"",""<|plamo:bos|>""]}"
+	Else
+		body = "{""messages"":[{""role"":""user"",""content"":" & JsonStr(Prompt) & "}],""n_predict"":" & maxTok & ",""temperature"":0.7,""top_p"":0.8,""top_k"":20,""repeat_penalty"":1.05}"
+	End If
 	Dim job As HttpJob
 	job.Initialize("", Me)
 	job.PostString("http://127.0.0.1:" & ServerPort & "/v1/chat/completions", body)

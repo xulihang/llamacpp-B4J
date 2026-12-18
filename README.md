@@ -19,7 +19,7 @@ It can also translate through a remote OpenAI-compatible API (tested with DeepSe
 - A llama.cpp release for your OS. Put the binaries in `LlamaDir`:
   - Windows: `llama-server.exe`, `llama-completion.exe` and all the DLLs from the release zip.
   - Linux / macOS: `llama-server`, `llama-completion` and the shared libraries. The class sets the execute permission if it is missing.
-- A GGUF model file (tested with `Hy-MT3-1.8B-Q4_K_M.gguf`).
+- A GGUF model file (tested with `Hy-MT3-1.8B-Q4_K_M.gguf` and `plamo-3-translate-2b-Q4_K_M.gguf`).
 
 ## Quick start
 
@@ -50,8 +50,13 @@ Set these public fields before calling `Translate*`.
 | Field | Default | Description |
 |---|---|---|
 | `TargetLanguage` | `"zh"` | Target language used by `Translate`, `TranslateAll`, `TranslateLines`. A language code (`zh`, `en`, `ja`, `zh-TW`, `zh-HK`, `fr`, ...) or an English name (`Chinese`). Codes are converted to English names for the prompt; `zh-TW`/`zh-HK`/`zh-Hant` map to Traditional Chinese. |
-| `Instruction` | `""` | When non-empty, replaces the generated instruction for `Translate`, `TranslateAll`, `TranslateLines`. The text is appended after a newline: `Instruction & Chr(10) & Text`. `TranslateTo*` always uses the language argument instead. |
-| `Terms` | Null | Terminology map: source term → target term, e.g. `CreateMap("Dragon": "巨龙", "Magic Sword": "魔法之剑")`. When non-empty, the prompt uses the Hy-MT3 terminology format (see below). |
+| `Instruction` | `""` | When non-empty, replaces the generated instruction for `Translate`, `TranslateAll`, `TranslateLines`. The text is appended after a newline: `Instruction & Chr(10) & Text`. `TranslateTo*` always uses the language argument instead. Ignored by PLaMo models (PFML3 prompt). |
+| `ModelFormat` | `"auto"` | How the local prompt is built: `"auto"` detects PLaMo 3 Translate from the model file name (contains `plamo-3-translate`) and uses its native PFML3 prompt, otherwise the instruction prompt; `"plamo"` forces PFML3; `"instruct"` forces the instruction prompt (Hy-MT3 and other instruct models). Only affects the local llama-server; remote API requests are unchanged. |
+| `TargetForm` | `""` | PLaMo only: Japanese output style, `"plain"` (da/dearu) or `"polite"` (desu/masu). Only applied when the target language is Japanese. |
+| `SourceLanguage` | `""` | PLaMo only: source language code or name (`"ja"`, `"Japanese"`, ...). Empty = auto-detect. Marking the source (e.g. `"ja"`) helps with short sentences and omitted subjects; needs a concrete target language. |
+| `Context` | `""` | PLaMo only: reference context for interpreting the source text — surrounding text or a description of the situation / speakers (e.g. `"女の子が友達のあかねに話しています。おねーちゃんはあたしの姉です。"`). Helps resolve omitted subjects and pronouns. |
+| `History` | Null | PLaMo only: previous source/translation pairs, a `List` of `Array As String(source, translation)` in document order (translation body only, no prompt/stop tokens). Helps names, pronouns and style stay consistent across a document. |
+| `Terms` | Null | Terminology map: source term → target term, e.g. `CreateMap("Dragon": "巨龙", "Magic Sword": "魔法之剑")`. When non-empty, the prompt uses the Hy-MT3 terminology format (see below), or the PLaMo PFML3 `glossary` element. |
 | `LlamaDir` | see above | Folder that contains `llama-server(.exe)` and `llama-completion(.exe)`. |
 | `ModelPath` | see above | Full path of the GGUF file. Any model supported by your llama.cpp build works. |
 | `Threads` | min(CPU cores, 8) | `-t` value. |
@@ -140,6 +145,49 @@ Translate the following text into {language}. Note that you must ONLY output the
 ```
 
 The terminology prompt is written for Hy-MT3. With other models you can use `Instruction` to define your own prompt.
+
+### PLaMo 3 Translate
+
+For `plamo-3-translate-2b-GGUF` the class builds the model's native [PFML3](https://www.modelscope.cn/models/pfnet/plamo-3-translate-2b-GGUF) prompt instead of the instruction prompt (`ModelFormat = "auto"` detects it from the file name):
+
+```
+<|plamo:tag|>dataset<|plamo:msg|>translation
+[<|plamo:tag|>glossary<|plamo:index|>{source}<|plamo:item|>{target} ...]
+<|plamo:tag|>input<|plamo:msg|>{text}
+<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{code}[<|plamo:key|>form<|plamo:val|>{form}]<|plamo:msg|>
+```
+
+- The prompt is sent as the `user` message of `/v1/chat/completions` (the model's chat template passes it through verbatim) with `temperature: 0` and `stop: ["<|plamo:tag|>", "<|plamo:bos|>"]`.
+- `TargetLanguage` / `TranslateTo*` accept the model's language codes: `zh` / `zh-CN` / `zh-SG` map to `zh-hans`, `zh-TW` / `zh-HK` / `zh-MO` / `zh-Hant` map to `zh-hant`; other codes (`ja`, `en`, `ko`, `fr`, ...) and English names (`Chinese`, `Traditional Chinese`, `Japanese`, ...) are converted too. `zh-hans` and `zh-hant` are separate languages for this model.
+- `Terms` becomes the PFML3 `glossary` element (directional: source term → target term).
+- `TargetForm = "plain"` or `"polite"` sets the Japanese output style (only for `ja`).
+- `Instruction` is ignored for PLaMo models.
+
+#### Pronouns when translating Japanese into English
+
+Japanese omits subjects and pronouns, so the model can mis-assign "I / you / he / she".
+Two things address this:
+
+- **Split the text into sentences on the caller side.** Pass one sentence per `List`
+  item to `TranslateAll` / `TranslateAllTo`, or one sentence per line to `TranslateLines`
+  (the class sends one item/line per PFML3 input line). A long run-on line makes the
+  model merge speakers and omitted subjects: `破っ!!あー、調子いい.…あたしはおねーちゃんと違って男なんか、大っ嫌いなの.…`
+  passed as one item gives "…it's because she does nothing but that she's never popular…
+  Unlike me, I absolutely hate guys", while split into sentences (`破っ!!` / `あー、` /
+  `調子いい.` / … / `あたしはおねーちゃんと違って男なんか、` / `大っ嫌いなの.`) it gives
+  "…that's why you're never popular… Unlike you, big sister, I absolutely hate guys."
+  (`おねーちゃん` here addresses the listener — "you, big sister" — not a third person).
+  The demo app shows a `SplitSentences` helper (breaks after `。` `．` `！` `？` `!` `?`
+  `.` `、` `,`, not inside `...` or `3.14`, keeping closing quotes with the sentence);
+  adapt it to your own text source.
+- **Model options for the remaining ambiguities.**
+  - `SourceLanguage = "ja"` marks the input as Japanese; short sentences with omitted
+    subjects are then more often rendered with the right person.
+  - `Context` describes the scene / speakers, e.g. `"女の子が友達のあかねに話しています。"`,
+    for word-sense and reference ambiguities the sentence alone cannot resolve.
+  - `Terms` (glossary) pins names and address terms directionally for the target language,
+    e.g. `CreateMap("あかね": "Akane", "おねーちゃん": "you")`; `History` feeds previous
+    source/translation pairs so names and pronouns stay consistent across a document.
 
 ## Server lifecycle
 
